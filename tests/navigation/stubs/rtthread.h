@@ -52,6 +52,9 @@ static int rt_thread_delay_until(rt_tick_t *previous, rt_tick_t increment)
     return RT_EOK;
 }
 static int uart_error, irq_mask;
+static uint8_t uart_fifo[512];
+static size_t uart_queued;
+static uint32_t uart_delay;
 static uint32_t rt_tick_get_millisecond(void) { return clock_ms; }
 static void rt_thread_mdelay(uint32_t ms) { clock_ms += ms; }
 static rt_base_t rt_hw_interrupt_disable(void) { int previous = irq_mask; irq_mask = 1; return previous; }
@@ -64,7 +67,7 @@ static rt_device_t rt_device_find(const char *name)
 }
 static rt_ssize_t rt_device_read(rt_device_t dev, int offset, uint8_t *buf, size_t len)
 {
-    (void)dev; (void)offset; (void)buf; (void)len;
+    (void)dev; (void)offset;
     if (test_schedule)
     {
         static const uint32_t expected[] = {100,105,110,125,130};
@@ -73,5 +76,13 @@ static rt_ssize_t rt_device_read(rt_device_t dev, int offset, uint8_t *buf, size
             longjmp(nav_exit,1);
         clock_ms += nav_polls == 3 ? 11U : 1U;
     }
-    return uart_error ? -1 : 0;
+    if (uart_error)
+        return -1;
+    clock_ms += uart_delay;
+    uart_delay = 0;
+    size_t n = uart_queued < len ? uart_queued : len;
+    memcpy(buf, uart_fifo, n);
+    uart_queued -= n;
+    memmove(uart_fifo, uart_fifo + n, uart_queued);
+    return (rt_ssize_t)n;
 }

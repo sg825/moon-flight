@@ -18,6 +18,9 @@ float imu_Ki = 0.0001f;
 static float q0, q1, q2, q3, exInt, eyInt, ezInt;
 static FLOAT_XYZ gyro_state;
 static bool ready;
+#ifdef MOON_ENABLE_BENCH_COMMANDS
+static uint32_t sample_sequence, calibration_sequence;
+#endif
 #if IMU_USE_INIT_BIAS
 static bool init_bias_recorded;
 static FLOAT_XYZ init_bias;
@@ -37,10 +40,19 @@ bool IMU_init(void)
         rt_kprintf("IMU initialization or stationary calibration failed\n");
         return false;
     }
-    q0 = 1.0f;
-    q1 = q2 = q3 = exInt = eyInt = ezInt = 0.0f;
+    // 按本工程的轴定义，静止重力方向为 (sin(roll), cos(roll)sin(pitch),
+    // cos(roll)cos(pitch))。从均值初始化，避免带倾角启动时从零缓慢收敛。
+    const float *a = g_icm_accgyro.gravity;
+    const float norm = sqrtf(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+    if (!isfinite(norm) || norm <= 0.0f || a[2] <= 0.0f)
+        return false;
+    q0 = sqrtf(0.5f * (1.0f + a[2] / norm));
+    q1 = a[1] / (2.0f * q0 * norm);
+    q2 = -a[0] / (2.0f * q0 * norm);
+    q3 = exInt = eyInt = ezInt = 0.0f;
     gyro_state = Gyr_filt = Acc_filt = (FLOAT_XYZ){0};
-    Att_Angle = (FLOAT_ANGLE){0};
+    Att_Angle = (FLOAT_ANGLE){asinf(a[0] / norm) * RAD_TO_DEG,
+                              atan2f(a[1], a[2]) * RAD_TO_DEG, 0.0f};
 #if IMU_USE_INIT_BIAS
     init_bias_recorded = false;
 #endif
@@ -48,13 +60,16 @@ bool IMU_init(void)
     return true;
 }
 
-bool IMU_Prepare_Data(void)
+imu_sample_result_t IMU_Read_Sample(void)
 {
     accgyroDev_t *dev = &g_icm_accgyro;
-    if (!ready || !icm42688_read_sample(dev))
-        return false;
+    bool fresh;
+    if (!ready || !icm42688_poll(dev, &fresh))
+        return IMU_SAMPLE_ERROR;
+    if (!fresh)
+        return IMU_SAMPLE_NONE;
 
-    // 先在 int 宽度上去零偏，避免 int16_t 在量程边缘反向回绕。
+    // 浮点去零偏，保留不足一个 LSB 的静止均值。
     const float scale = dev->gyroScale / RAD_TO_DEG;
     Gyr_filt.X = pt1_filter(&gyro_state.X, (dev->gyroData[0] - dev->gyroData_offset[0]) * scale);
     Gyr_filt.Y = pt1_filter(&gyro_state.Y, (dev->gyroData[1] - dev->gyroData_offset[1]) * scale);
@@ -74,7 +89,15 @@ bool IMU_Prepare_Data(void)
     Acc_filt.Y -= init_bias.Y;
     Acc_filt.Z -= init_bias.Z;
 #endif
-    return true;
+#ifdef MOON_ENABLE_BENCH_COMMANDS
+    ++sample_sequence;
+#endif
+    return IMU_SAMPLE_NEW;
+}
+
+bool IMU_Prepare_Data(void)
+{
+    return IMU_Read_Sample() == IMU_SAMPLE_NEW;
 }
 
 static float IMU_CalcDynamicKp(float gx, float gy, float gz)
@@ -94,19 +117,23 @@ bool IMUupdate(FLOAT_XYZ *gyro, FLOAT_XYZ *acc, FLOAT_ANGLE *angle)
     if (!isfinite(a2) || !isfinite(gx) || !isfinite(gy) || !isfinite(gz))
         return false;
 
-    // 单轴为零是正常数据。接近零重力时只积分陀螺仪，不归一化零向量。
-    if (a2 > 1.0e-6f)
+    // 加速度模长偏离 1 g 时降低重力方向的权重，超过 10% 时仅用陀螺仪。
+    // 不能只按轴值是否非零判断，也不把明显的机动加速度当成机体倾斜。
+    if (a2 > 0.90f * 0.90f && a2 < 1.10f * 1.10f)
     {
-        float inv = 1.0f / sqrtf(a2);
+        const float norm = sqrtf(a2);
+        const float deviation = fabsf(norm - 1.0f);
+        const float weight = deviation <= 0.03f ? 1.0f : (0.10f - deviation) / 0.07f;
+        float inv = 1.0f / norm;
         ax *= inv;
         ay *= inv;
         az *= inv;
         float vx = 2.0f * (q1 * q3 - q0 * q2);
         float vy = 2.0f * (q0 * q1 + q2 * q3);
         float vz = q0*q0 - q1*q1 - q2*q2 + q3*q3;
-        float ex = ay * vz - az * vy;
-        float ey = az * vx - ax * vz;
-        float ez = ax * vy - ay * vx;
+        float ex = weight * (ay * vz - az * vy);
+        float ey = weight * (az * vx - ax * vz);
+        float ez = weight * (ax * vy - ay * vx);
         exInt = 0.99f * (exInt + ex * imu_Ki);
         eyInt = 0.99f * (eyInt + ey * imu_Ki);
         ezInt = 0.99f * (ezInt + ez * imu_Ki);
@@ -114,6 +141,12 @@ bool IMUupdate(FLOAT_XYZ *gyro, FLOAT_XYZ *acc, FLOAT_ANGLE *angle)
         gx += kp * ex + exInt;
         gy += kp * ey + eyInt;
         gz += kp * ez + ezInt;
+    }
+    else
+    {
+        exInt *= 0.99f;
+        eyInt *= 0.99f;
+        ezInt *= 0.99f;
     }
 
     // 所有导数都使用同一时刻的四元数。
@@ -158,20 +191,40 @@ static void set_gain(int argc, char **argv, float *gain, float limit)
 static void imu_set_Kp(int argc, char **argv) { set_gain(argc, argv, &imu_Kp, 2.0f); }
 static void imu_set_Ki(int argc, char **argv) { set_gain(argc, argv, &imu_Ki, 1.0f); }
 
+// 台架校准仅抓取控制线程发布的新样本，不能另行读 SPI 或清 DRDY。
+static bool bench_sample(accgyroDev_t *sample, bool *fresh)
+{
+    rt_enter_critical();
+    const bool ok = !g_flight_control.armed && flight_imu_fresh();
+    *fresh = ok && calibration_sequence != sample_sequence;
+    if (*fresh)
+    {
+        calibration_sequence = sample_sequence;
+        memcpy(sample->accData, g_icm_accgyro.accData, sizeof(sample->accData));
+        memcpy(sample->gyroData, g_icm_accgyro.gyroData, sizeof(sample->gyroData));
+    }
+    rt_exit_critical();
+    return ok;
+}
+
 static void imu_calibrate(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
     if (!ready || g_flight_control.armed)
         return;
+    rt_enter_critical();
     accgyroDev_t sample = g_icm_accgyro;
+    calibration_sequence = sample_sequence;
+    rt_exit_critical();
+    sample.poll = bench_sample;
     if (!icm42688_calibrate(&sample, true))
     {
         rt_kprintf("Calibration failed. Keep IMU level and stationary.\n");
         return;
     }
     rt_enter_critical();
-    if (!g_flight_control.armed)
+    if (!g_flight_control.armed && flight_imu_fresh())
     {
         memcpy(g_icm_accgyro.accData_offset, sample.accData_offset, sizeof(sample.accData_offset));
         memcpy(g_icm_accgyro.gyroData_offset, sample.gyroData_offset, sizeof(sample.gyroData_offset));
@@ -191,8 +244,9 @@ static void imu_show_Kp_Ki(void)
 static void imu_calibrate_show(void)
 {
     const accgyroDev_t *d = &g_icm_accgyro;
-    rt_kprintf("IMU offsets (LSB) gyro=%d %d %d acc=%d %d %d\n",
-               d->gyroData_offset[0], d->gyroData_offset[1], d->gyroData_offset[2],
+    rt_kprintf("IMU offsets gyro(mLSB)=%d %d %d acc(LSB)=%d %d %d\n",
+               (int)(d->gyroData_offset[0] * 1000), (int)(d->gyroData_offset[1] * 1000),
+               (int)(d->gyroData_offset[2] * 1000),
                d->accData_offset[0], d->accData_offset[1], d->accData_offset[2]);
 }
 MSH_CMD_EXPORT(imu_show_Kp_Ki, show IMU gains);

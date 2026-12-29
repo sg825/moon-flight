@@ -64,6 +64,10 @@ static struct at32_spi_config spi_config[] = {
 #endif
 };
 
+/* Keep per-bus hardware errors until the active DMA transfer observes them.
+ * The SPI IRQ must clear the peripheral flags even when the thread is busy. */
+static volatile rt_uint32_t spi_fault[sizeof(spi_config) / sizeof(spi_config[0])];
+
 /* private rt-thread spi ops function */
 static rt_err_t configure(struct rt_spi_device* device, struct rt_spi_configuration* configuration);
 static rt_ssize_t xfer(struct rt_spi_device* device, struct rt_spi_message* message);
@@ -324,16 +328,20 @@ static rt_bool_t spi_wait_dma(struct at32_spi_config *cfg, rt_bool_t rx,
     else if (count > 16U)
         budget += reload * ((rt_uint32_t)count / 32U);
     rt_uint32_t spins = budget + 1000U;
+    const rt_uint32_t error_mask = SPI_MMERR_FLAG | (rx ? SPI_I2S_ROERR_FLAG : 0U);
 
-    while (!cfg->dma_tx->dma_done || (rx && !cfg->dma_rx->dma_done) ||
-           spi_i2s_flag_get(cfg->spi_x, SPI_I2S_BF_FLAG) != RESET)
+    for (;;)
     {
+        rt_bool_t done = cfg->dma_tx->dma_done && (!rx || cfg->dma_rx->dma_done);
+        rt_uint32_t status = cfg->spi_x->sts;
+        if ((status | spi_fault[cfg - spi_config]) & error_mask)
+            return RT_FALSE;
         rt_uint32_t now = SysTick->VAL;
         elapsed += prev >= now ? prev - now : prev + reload - now;
         if (elapsed >= budget || --spins == 0) return RT_FALSE;
+        if (done && !(status & SPI_I2S_BF_FLAG)) return RT_TRUE;
         prev = now;
     }
-    return RT_TRUE;
 }
 
 static void spi_abort_channel(struct dma_config *dma)
@@ -476,6 +484,7 @@ static rt_ssize_t xfer(struct rt_spi_device* device, struct rt_spi_message* mess
         if ((cfg->spi_dma_flag & RT_DEVICE_FLAG_DMA_TX) &&
             (!recv_buf || (cfg->spi_dma_flag & RT_DEVICE_FLAG_DMA_RX)))
         {
+            spi_fault[cfg - spi_config] = 0;
             if (recv_buf) _spi_dma_receive(instance, recv_buf, send_length);
             _spi_dma_transmit(instance, (uint8_t *)send_buf, send_length);
             if (!spi_wait_dma(cfg, recv_buf != RT_NULL, send_length, config->max_hz))
@@ -631,16 +640,19 @@ void spi_dma_isr(struct dma_config *dma_instance)
     }
 }
 
-void spi_isr(spi_type *spi_x)
+static void spi_isr(unsigned index)
 {
+    spi_type *spi_x = spi_config[index].spi_x;
     if(spi_i2s_flag_get(spi_x, SPI_I2S_ROERR_FLAG) != RESET)
     {
+        spi_fault[index] |= SPI_I2S_ROERR_FLAG;
         /* clear rx overrun error flag */
         spi_i2s_flag_clear(spi_x, SPI_I2S_ROERR_FLAG);
     }
 
     if(spi_i2s_flag_get(spi_x, SPI_MMERR_FLAG) != RESET)
     {
+        spi_fault[index] |= SPI_MMERR_FLAG;
         /* clear master mode error flag */
         spi_i2s_flag_clear(spi_x, SPI_MMERR_FLAG);
     }
@@ -652,7 +664,7 @@ void SPI1_IRQHandler(void)
     /* enter interrupt */
     rt_interrupt_enter();
 
-    spi_isr(spi_config[SPI1_INDEX].spi_x);
+    spi_isr(SPI1_INDEX);
 
     /* leave interrupt */
     rt_interrupt_leave();
@@ -688,7 +700,7 @@ void SPI2_IRQHandler(void)
     /* enter interrupt */
     rt_interrupt_enter();
 
-    spi_isr(spi_config[SPI2_INDEX].spi_x);
+    spi_isr(SPI2_INDEX);
 
     /* leave interrupt */
     rt_interrupt_leave();
@@ -724,7 +736,7 @@ void SPI3_IRQHandler(void)
     /* enter interrupt */
     rt_interrupt_enter();
 
-    spi_isr(spi_config[SPI3_INDEX].spi_x);
+    spi_isr(SPI3_INDEX);
 
     /* leave interrupt */
     rt_interrupt_leave();
@@ -760,7 +772,7 @@ void SPI4_IRQHandler(void)
     /* enter interrupt */
     rt_interrupt_enter();
 
-    spi_isr(spi_config[SPI4_INDEX].spi_x);
+    spi_isr(SPI4_INDEX);
 
     /* leave interrupt */
     rt_interrupt_leave();

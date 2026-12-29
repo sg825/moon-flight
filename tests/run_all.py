@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 here = Path(__file__).resolve().parent
 cases = ["schedule/test_schedule.py", "telemetry/test_telemetry.py",
          "imu/test_imu.py", "uart/test_uart.py", "navigation/test.bat",
-         "receiver_control/run.py", "runtime/test_runtime.py",
+         "receiver_control/run.py", "control/run.py", "runtime/test_runtime.py", "dshot/run.py",
          "storage/test_storage.py", "ground_station/run.py", "ground_station/transport.py", "ground_station/player.py",
          "ground_station/loopback.py"]
 for case in cases:

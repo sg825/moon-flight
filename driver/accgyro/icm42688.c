@@ -7,6 +7,8 @@
 #define ICM42688_SPI_BUS_NAME "spi1"
 #define ICM42688_SPI_DEV_NAME "spi10"
 #define CALIBRATION_SAMPLES   200
+#define CALIBRATION_ATTEMPTS  250
+#define GYRO_MEAN_LIMIT_DPS   1.2f
 
 static struct rt_spi_device *icm_spi_dev;
 accgyroDev_t g_icm_accgyro;
@@ -34,6 +36,7 @@ static bool set_bank(uint8_t bank)
 
 static bool icm42688p_detect(void)
 {
+    rt_thread_mdelay(2); // DS-000347 §3.3，上电至少 1 ms 后方可访问寄存器
     if (!set_bank(ICM42688P_BANK_SELECT0) ||
         !spi_write_reg(icm_spi_dev, ICM42688P_RA_DEVICE_CONFIG, DEVICE_CONFIG_SOFT_RESET_BIT))
         return false;
@@ -68,7 +71,7 @@ static bool icm42688_init(accgyroDev_t *dev)
     // 关闭传感器，配置抗混叠和低延迟滤波，保留原来的 8 kHz、±2000 dps、±16 g 配置。
     const aafConfig_t aaf = {6, 36, 10};
     const uint8_t odr = 3;
-    uint8_t intf_cfg;
+    uint8_t int_cfg;
     if (!spi_write_reg(icm_spi_dev, ICM42688P_RA_PWR_MGMT0, PWR_MGMT0_GYRO_ACCEL_OFF) ||
         !set_bank(ICM42688P_BANK_SELECT1) ||
         !spi_write_reg(icm_spi_dev, ICM42688P_RA_GYRO_CONFIG_STATIC3, aaf.delt) ||
@@ -81,11 +84,14 @@ static bool icm42688_init(accgyroDev_t *dev)
         !set_bank(ICM42688P_BANK_SELECT0) ||
         !spi_write_reg(icm_spi_dev, ICM42688P_RA_GYRO_ACCEL_CONFIG0,
                        ACCEL_UI_FILT_BW_LOW_LATENCY | GYRO_UI_FILT_BW_LOW_LATENCY) ||
-        !spi_read_regs(icm_spi_dev, ICM42688P_INTF_CONFIG1, &intf_cfg, 1))
+        !spi_read_regs(icm_spi_dev, ICM42688P_RA_INT_CONFIG1, &int_cfg, 1))
         return false;
 
-    intf_cfg = (intf_cfg & ~INTF_CONFIG1_AFSR_MASK) | INTF_CONFIG1_AFSR_DISABLE;
-    if (!spi_write_reg(icm_spi_dev, ICM42688P_INTF_CONFIG1, intf_cfg) ||
+    // DS-000347 Rev 1.8 §14.50，ODR >= 4 kHz。保留 0x64 的保留位，
+    // 不修改 INTF_CONFIG1 (0x4D) 未公开的高四位。
+    int_cfg = (int_cfg & ~ICM42688P_INT_ASYNC_RESET) |
+              ICM42688P_INT_TPULSE_8US | ICM42688P_INT_TDEASSERT_DISABLE;
+    if (!spi_write_reg(icm_spi_dev, ICM42688P_RA_INT_CONFIG1, int_cfg) ||
         !spi_write_reg(icm_spi_dev, ICM42688P_RA_GYRO_CONFIG0, odr) ||
         !spi_write_reg(icm_spi_dev, ICM42688P_RA_ACCEL_CONFIG0, odr) ||
         !spi_write_reg(icm_spi_dev, ICM42688P_RA_PWR_MGMT0,
@@ -93,16 +99,27 @@ static bool icm42688_init(accgyroDev_t *dev)
         return false;
 
     rt_thread_mdelay(60);
-    uint8_t config[2];
-    return spi_read_regs(icm_spi_dev, ICM42688P_RA_GYRO_CONFIG0, config, sizeof(config)) &&
-           config[0] == odr && config[1] == odr && dev->clear_offset(dev);
+    uint8_t config[5], status;
+    // 先检查低噪声模式、量程、ODR 与滤波设置，再读清复位时的中断状态。
+    return spi_read_regs(icm_spi_dev, ICM42688P_RA_PWR_MGMT0, config, sizeof(config)) &&
+           (config[0] & 0x0f) == (PWR_MGMT0_ACCEL_MODE_LN | PWR_MGMT0_GYRO_MODE_LN) &&
+           config[1] == odr && config[2] == odr &&
+           config[4] == (ACCEL_UI_FILT_BW_LOW_LATENCY | GYRO_UI_FILT_BW_LOW_LATENCY) &&
+           spi_read_regs(icm_spi_dev, ICM42688P_RA_INT_STATUS, &status, 1) &&
+           status != 0xff && dev->clear_offset(dev);
 }
 
-// 一次连续读取加速度和陀螺仪，避免两次传输之间跨过采样边界。
-bool icm42688_read_sample(accgyroDev_t *dev)
+// 0x1F..0x2D 同一次突发读取。末字节 INT_STATUS 读清，不能再单独读取。
+bool icm42688_poll(accgyroDev_t *dev, bool *fresh)
 {
-    uint8_t data[12];
+    uint8_t data[ICM42688P_RA_INT_STATUS - ICM42688P_RA_ACCEL_DATA_X1 + 1];
+    if (!fresh)
+        return false;
+    *fresh = false;
     if (!dev || !spi_read_regs(icm_spi_dev, dev->accDataReg, data, sizeof(data)))
+        return false;
+    const uint8_t status = data[sizeof(data) - 1];
+    if (status & ICM42688P_RESET_DONE_INT)
         return false;
 
     int16_t raw[6];
@@ -117,26 +134,40 @@ bool icm42688_read_sample(accgyroDev_t *dev)
     }
     if (all_zero || all_ff)
         return false;
+    // 没有新数据时寄存器保留上一次结果。相同数值也可能是有效新样本。
+    if (!(status & ICM42688P_DATA_RDY_INT))
+        return true;
     for (int i = 0; i < 3; ++i)
     {
         dev->accData[i] = raw[i];
         dev->gyroData[i] = raw[i + 3];
     }
+    *fresh = true;
     return true;
+}
+
+bool icm42688_read_sample(accgyroDev_t *dev)
+{
+    bool fresh;
+    return icm42688_poll(dev, &fresh) && fresh;
 }
 
 // 开机只校准陀螺仪。仅在用户明确水平放置时才更新加速度偏置，保留 Z 轴 1 g。
 bool icm42688_calibrate(accgyroDev_t *dev, bool level)
 {
-    if (!dev)
+    if (!dev || !dev->poll)
         return false;
     int32_t sum_a[3] = {0}, sum_g[3] = {0};
     int16_t min_a[3], max_a[3], min_g[3], max_g[3];
-    for (int n = 0; n < CALIBRATION_SAMPLES; ++n)
+    int n = 0;
+    for (int attempt = 0; attempt < CALIBRATION_ATTEMPTS && n < CALIBRATION_SAMPLES; ++attempt)
     {
         rt_thread_mdelay(1);
-        if (!icm42688_read_sample(dev))
+        bool fresh;
+        if (!dev->poll(dev, &fresh))
             return false;
+        if (!fresh)
+            continue;
         float norm2 = 0.0f;
         for (int i = 0; i < 3; ++i)
         {
@@ -147,23 +178,31 @@ bool icm42688_calibrate(accgyroDev_t *dev, bool level)
             if (!n || g > max_g[i]) max_g[i] = g;
             float ag = a * dev->accScale;
             norm2 += ag * ag;
-            if (fabsf(g * dev->gyroScale) > 8.0f ||
-                (max_g[i] - min_g[i]) * dev->gyroScale > 3.0f ||
+            if (fabsf(g * dev->gyroScale) > 3.0f ||
+                (max_g[i] - min_g[i]) * dev->gyroScale > 2.0f ||
                 (max_a[i] - min_a[i]) * dev->accScale > 0.10f ||
                 (level && fabsf(ag - (i == 2 ? 1.0f : 0.0f)) > 0.10f))
                 return false;
             sum_a[i] += a;
             sum_g[i] += g;
         }
-        if (norm2 < 0.85f * 0.85f || norm2 > 1.15f * 1.15f)
+        if (norm2 < 0.95f * 0.95f || norm2 > 1.05f * 1.05f)
             return false;
+        ++n;
     }
+    if (n != CALIBRATION_SAMPLES || sum_a[2] <= 0)
+        return false;
+    // ±0.5 °/s 为常温零速典型容差。另留温漂裕量，避免把慢转当成零偏。
+    for (int i = 0; i < 3; ++i)
+        if (fabsf(sum_g[i] * dev->gyroScale / CALIBRATION_SAMPLES) > GYRO_MEAN_LIMIT_DPS)
+            return false;
     for (int i = 0; i < 3; ++i)
     {
-        dev->gyroData_offset[i] = sum_g[i] / CALIBRATION_SAMPLES;
+        dev->gyroData_offset[i] = sum_g[i] / (float)CALIBRATION_SAMPLES;
         if (level)
             dev->accData_offset[i] = sum_a[i] / CALIBRATION_SAMPLES -
                                      (i == 2 ? (int16_t)dev->acc_1G : 0);
+        dev->gravity[i] = (sum_a[i] / (float)CALIBRATION_SAMPLES - dev->accData_offset[i]) * dev->accScale;
     }
     return true;
 }
@@ -180,6 +219,7 @@ bool accgyro_init(accgyroDev_t *dev)
     dev->init = icm42688_init;
     dev->readGyro = icm42688_read_sample;
     dev->readAcc = icm42688_read_sample;
+    dev->poll = icm42688_poll;
     dev->clear_offset = clear_gyro_offset;
     return dev->init(dev);
 }

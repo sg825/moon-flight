@@ -18,7 +18,7 @@
 #define DBG_LVL                         DBG_INFO
 #include <rtdbg.h>
 
-#ifdef RT_USING_FINSH
+#if defined(RT_USING_FINSH) && !defined(MOON_FLIGHT_CONSOLE)
 #include <finsh.h>
 static void reboot(uint8_t argc, char **argv)
 {

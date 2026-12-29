@@ -8,7 +8,6 @@
 #include <rtthread.h>
 
 #define BARO_MAX_AGE_MS 100U
-#define GPS_READ_LIMIT 512U
 #define NAV_PERIOD_MS 5
 
 typedef struct {
@@ -57,28 +56,9 @@ bool position_get_snapshot(float *north, float *east, float *alt)
     return ok;
 }
 
-static bool read_gps(rt_device_t uart)
-{
-    if (!uart)
-        return false;
-    uint8_t buf[64];
-    /* 限制每轮最多清空一个串口缓冲区，避免阻塞气压计。 */
-    for (unsigned int n = 0; n < GPS_READ_LIMIT / sizeof(buf); ++n)
-    {
-        rt_ssize_t len = rt_device_read(uart, 0, buf, sizeof(buf));
-        if (len < 0 || len > (rt_ssize_t)sizeof(buf))
-            return false;
-        for (rt_ssize_t i = 0; i < len; ++i)
-            g_bz121_gps.update(&g_bz121_gps, buf[i]);
-        if (len < (rt_ssize_t)sizeof(buf))
-            break;
-    }
-    return true;
-}
-
 static void position_poll(rt_device_t uart)
 {
-    bool gps_ok = read_gps(uart);
+    bool gps_ok = bz121_poll(&g_bz121_gps, uart);
     baroDev_t *baro = &g_bmp280_baro;
     bool baro_new = baro->read_press && baro->read_press(baro);
     uint32_t now = rt_tick_get_millisecond();

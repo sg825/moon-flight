@@ -348,6 +348,10 @@ def diagnostics(app, view):
             ("telemetry_errors", "遥测错误"),
             ("uart_overflows", "串口溢出"),
             ("spi_errors", "SPI 错误"),
+            ("imu_empty", "IMU 无新样本"),
+            ("imu_stale", "IMU 连续缺样"),
+            ("stale_output", "过期指令拦截"),
+            ("dshot_errors", "DShot 异常"),
         ]
     ):
         r, c = i // 5, (i % 5) * 2

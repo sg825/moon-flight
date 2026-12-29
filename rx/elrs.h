@@ -53,6 +53,10 @@ struct elrsDev_s
     uint8_t crsf_pos;                              // 已接收的字节数（索引）
     uint32_t crsf_last_byte_ms;
     uint32_t last_poll_ms;
+    bool flush_required;
+    /* 每个完整通道帧都能置位。只允许控制线程在取走通道快照时清除。 */
+    bool pending_stop;
+    bool pending_unsafe_arm;
 
     /* 通道数据（原始 + 标准化） */
     uint16_t raw_channels[ELRS_CHANNEL_COUNT];    // 原始通道值，协议定义：172 ~ 1811
@@ -83,5 +87,8 @@ bool rx_init(void);
 
 /* 仅在线程上下文调用。out 是调用方独立存储。失效时返回 false 并置最低油门、锁定。 */
 bool rx_get_snapshot(elrsDev_t *out);
+
+/* 仅供控制线程调用。锁定或拒绝解锁的事件被后续高位帧覆盖时返回 false。 */
+bool rx_get_control_snapshot(elrsDev_t *out, bool armed);
 
 #endif

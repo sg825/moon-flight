@@ -173,7 +173,7 @@ rt_base_t rt_pin_get(const char *name)
     return _hw_pin.ops->pin_get(name);
 }
 
-#ifdef RT_USING_FINSH
+#if defined(RT_USING_FINSH) && !defined(MOON_FLIGHT_CONSOLE)
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>

@@ -5,6 +5,10 @@
 #define NAV_PVT_SIZE 92U
 #define GPS_WEEK_MS 604800000U
 #define UBX_BYTE_TIMEOUT_MS 100U
+#define GPS_RX_BUFFER_SIZE 512U
+/* 115200 8N1，满速约 44 ms 写满一个 FIFO。 */
+#define GPS_MAX_POLL_GAP_MS (GPS_RX_BUFFER_SIZE * 10000U / GPS_UART_BAUDRATE)
+#define GPS_RESYNC_MS 2000U
 
 gpsDev_t g_bz121_gps;
 static rt_device_t bz121_uart_dev;
@@ -19,6 +23,10 @@ static struct {
     uint8_t payload[NAV_PVT_SIZE];
     uint8_t count, a, b;
     uint32_t last_byte_ms;
+    uint32_t last_poll_ms;
+    bool flush_required;
+    bool have_fix, resync_pending;
+    uint32_t fix_tow, fix_ms, candidate_tow, candidate_ms;
 } parser;
 
 static uint16_t le16(const uint8_t *p)
@@ -31,6 +39,53 @@ static uint32_t le32(const uint8_t *p)
     return (uint32_t)le16(p) | ((uint32_t)le16(p + 2) << 16);
 }
 
+static bool usable_fix(const gps_data_t *d)
+{
+    return (d->fix_type == GPS_FIX_3D || d->fix_type == GPS_FIX_GNSS) &&
+           (d->fix_status & 1U) && !d->invalid_llh &&
+           d->pDOP > 0 && d->pDOP <= GPS_PDOP_MAX &&
+           d->lat >= -900000000 && d->lat <= 900000000 &&
+           d->lon >= -1800000000 && d->lon <= 1800000000;
+}
+
+static uint32_t tow_delta(uint32_t current, uint32_t previous)
+{
+    return (current + GPS_WEEK_MS - previous) % GPS_WEEK_MS;
+}
+
+static bool accept_tow(uint32_t tow, uint32_t now)
+{
+    if (parser.have_fix)
+    {
+        uint32_t delta = tow_delta(tow, parser.fix_tow);
+        if (!delta)
+            return false; /* 即使超时也不允许重播上一帧续期。 */
+        if (delta > GPS_WEEK_MS / 2U)
+        {
+            if (now - parser.fix_ms < GPS_MAX_AGE_MS)
+                return false;
+            /* 接收机重启或校时后 iTOW 可能回退。过期后要求两次递增的
+             * 有效定位（含 1 Hz 接收机），不凭单个迟到包切换时间基准。 */
+            uint32_t step = tow_delta(tow, parser.candidate_tow);
+            if (!parser.resync_pending || now - parser.candidate_ms > GPS_RESYNC_MS ||
+                step > GPS_RESYNC_MS)
+            {
+                parser.candidate_tow = tow;
+                parser.candidate_ms = now;
+                parser.resync_pending = true;
+                return false;
+            }
+            if (!step)
+                return false;
+        }
+    }
+    parser.resync_pending = false;
+    parser.have_fix = true;
+    parser.fix_tow = tow;
+    parser.fix_ms = now;
+    return true;
+}
+
 static void parse_nav_pvt(gpsDev_t *gps, const uint8_t *p, uint32_t now)
 {
     gps_data_t next = {0};
@@ -38,13 +93,6 @@ static void parse_nav_pvt(gpsDev_t *gps, const uint8_t *p, uint32_t now)
     if (next.itow_ms >= GPS_WEEK_MS)
         return;
 
-    if (gps->data.sequence)
-    {
-        /* 周内时间可回卷。重复帧不能续期，乱序帧不能覆盖有效定位。 */
-        uint32_t delta = (next.itow_ms + GPS_WEEK_MS - gps->data.itow_ms) % GPS_WEEK_MS;
-        if (delta == 0 || delta > GPS_WEEK_MS / 2U)
-            return;
-    }
     next.year = le16(p + 4);
     next.month = p[6];
     next.day = p[7];
@@ -68,6 +116,11 @@ static void parse_nav_pvt(gpsDev_t *gps, const uint8_t *p, uint32_t now)
     next.pDOP = le16(p + 76);
     next.hDOP = next.pDOP; /* 兼容旧版 ANO，NAV-PVT 没有单独的 HDOP/VDOP。 */
     next.invalid_llh = (p[78] & 1U) != 0;
+    /* 无定位的启动帧也要通知上层，但其 iTOW 不能成为判序基准。 */
+    if (!usable_fix(&next))
+        parser.resync_pending = false;
+    else if (!accept_tow(next.itow_ms, now))
+        return;
     next.update_ms = now;
     next.sequence = gps->data.sequence + 1U;
     if (!next.sequence)
@@ -80,9 +133,8 @@ static void sync_byte(uint8_t byte)
     parser.state = byte == UBX_SYNC1 ? SYNC2 : SYNC1;
 }
 
-static void ubx_update_byte(gpsDev_t *gps, uint8_t byte)
+static void ubx_update_at(gpsDev_t *gps, uint8_t byte, uint32_t now)
 {
-    uint32_t now = rt_tick_get_millisecond();
     if (now - parser.last_byte_ms > UBX_BYTE_TIMEOUT_MS)
         parser.state = SYNC1;
     parser.last_byte_ms = now;
@@ -141,14 +193,15 @@ static void ubx_update_byte(gpsDev_t *gps, uint8_t byte)
     parser.b += parser.a;
 }
 
+static void ubx_update_byte(gpsDev_t *gps, uint8_t byte)
+{
+    ubx_update_at(gps, byte, rt_tick_get_millisecond());
+}
+
 static bool gps_data_ready(gpsDev_t *gps)
 {
     const gps_data_t *d = &gps->data;
-    return d->sequence && (d->fix_type == GPS_FIX_3D || d->fix_type == GPS_FIX_GNSS) &&
-           (d->fix_status & 1U) && !d->invalid_llh &&
-           d->pDOP > 0 && d->pDOP <= GPS_PDOP_MAX &&
-           d->lat >= -900000000 && d->lat <= 900000000 &&
-           d->lon >= -1800000000 && d->lon <= 1800000000 &&
+    return d->sequence && usable_fix(d) &&
            (uint32_t)(rt_tick_get_millisecond() - d->update_ms) < GPS_MAX_AGE_MS;
 }
 
@@ -175,7 +228,8 @@ static bool bz121_init(gpsDev_t *gps)
     config.data_bits = DATA_BITS_8;
     config.stop_bits = STOP_BITS_1;
     config.parity = PARITY_NONE;
-    config.bufsz = 512;
+    config.bufsz = GPS_RX_BUFFER_SIZE;
+    parser.last_poll_ms = rt_tick_get_millisecond();
     if (rt_device_control(dev, RT_DEVICE_CTRL_CONFIG, &config) != RT_EOK ||
         rt_device_open(dev, RT_DEVICE_FLAG_INT_RX | RT_DEVICE_FLAG_RDWR) != RT_EOK)
         return false;
@@ -196,4 +250,43 @@ bool gps_init(gpsDev_t *gps)
 rt_device_t bz121_get_uart_dev(void)
 {
     return bz121_uart_dev;
+}
+
+bool bz121_poll(gpsDev_t *gps, rt_device_t uart)
+{
+    if (!gps || !uart)
+        return false;
+    uint8_t buf[64];
+    /* 没有逐字节中断时间戳。以上一次开始读 FIFO 的时刻作为本次帧尾
+     * 到达时间的下界，避免把排队和解析时间加回有效期。 */
+    const uint32_t earliest = parser.last_poll_ms;
+    const uint32_t start = rt_tick_get_millisecond();
+    const bool discard = parser.flush_required || start - earliest >= GPS_MAX_POLL_GAP_MS;
+    const uint32_t budget_start = discard ? start : earliest;
+    parser.last_poll_ms = start;
+    parser.flush_required = false;
+    for (unsigned n = 0; n < GPS_RX_BUFFER_SIZE / sizeof(buf); ++n)
+    {
+        rt_ssize_t len = rt_device_read(uart, 0, buf, sizeof(buf));
+        if (len < 0 || len > (rt_ssize_t)sizeof(buf) ||
+            rt_tick_get_millisecond() - budget_start >= GPS_MAX_POLL_GAP_MS)
+        {
+            /* 读取期间超时或失败，未能排空的部分下次继续丢弃。 */
+            parser.flush_required = true;
+            break;
+        }
+        if (!discard)
+            for (rt_ssize_t i = 0; i < len; ++i)
+                ubx_update_at(gps, buf[i], earliest);
+        if (len < (rt_ssize_t)sizeof(buf))
+            break;
+    }
+    if (discard || parser.flush_required)
+    {
+        parser.state = SYNC1;
+        parser.resync_pending = false;
+        gps->data.fix_status = 0;
+        return false;
+    }
+    return true;
 }

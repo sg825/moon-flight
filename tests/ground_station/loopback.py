@@ -145,7 +145,8 @@ static void check_rates(flight_control_t *f)
         }
         assert(locks == 1 && !strcmp(response,"Updated fc_rates\n"));
         pid_controller_t *r=&f->pid_rate_roll, *p=&f->pid_rate_pitch, *y=&f->pid_rate_yaw;
-        assert(r->limit == rate_limit_max && p->limit == rate_limit_max && y->limit == rate_limit_max);
+        assert(r->limit == FC_RATE_OUTPUT_MAX && p->limit == FC_RATE_OUTPUT_MAX &&
+               y->limit == FC_RATE_OUTPUT_MAX);
         ANO_DT_Send_PID_Params(r->kp,p->kp,y->kp,r->ki,p->ki,y->ki,
                                r->kd,p->kd,y->kd,rate_limit_max);
     }

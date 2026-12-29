@@ -309,7 +309,7 @@ class DroneGroundStation(Telemetry):
                 text = f"{125 * n / value:.1f} µs" if value else f"{n} cyc"
                 alert = bool(value and n > value)
             else:
-                text, alert = str(n), bool(n)
+                text, alert = str(n), bool(n) and key != "imu_empty"
             field.config(text=text, fg=layout.AMBER if alert else layout.INK)
         complete = all(k in status for k in self.diag_fields) and bool(value)
         self.probe_time.config(

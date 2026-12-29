@@ -1,7 +1,7 @@
 /**
  **************************************************************************
  * @file     dshot600.c
- * @brief    AT32F435/437 DShot600 测试驱动源文件
+ * @brief    AT32F435/437 DShot600 四路输出
  **************************************************************************
  * Copyright (c) 2025, Artery Technology
  **************************************************************************
@@ -16,12 +16,20 @@
 /* Private variables ---------------------------------------------------------*/
 // DMA缓冲区（4通道独立缓冲区）
 static uint16_t dshot_dma_buffer[DSHOT_CHANNEL_MAX][DSHOT_BITBANG_DMA_BUFFER_SIZE] = {0};
-// 通道状态变量
-static uint16_t channel_throttle[DSHOT_CHANNEL_MAX]  = {DSHOT_THROTTLE_MIN};
-static uint8_t  channel_telemetry[DSHOT_CHANNEL_MAX] = {0};
 
+static dma_channel_type *const channels[DSHOT_CHANNEL_MAX] = {
+    DSHOT_DMA_CHANNEL_1, DSHOT_DMA_CHANNEL_2, DSHOT_DMA_CHANNEL_3, DSHOT_DMA_CHANNEL_4
+};
+static volatile uint32_t *const outputs[DSHOT_CHANNEL_MAX] = {
+    DSHOT_TMR3_CH1_CCR, DSHOT_TMR3_CH2_CCR, DSHOT_TMR4_CH1_CCR, DSHOT_TMR4_CH2_CCR
+};
+#define COMPLETE_MASK (DMA1_FDT3_FLAG | DMA1_FDT4_FLAG | DMA1_FDT5_FLAG | DMA1_FDT6_FLAG)
+#define ERROR_MASK (DMA1_DTERR3_FLAG | DMA1_DTERR4_FLAG | DMA1_DTERR5_FLAG | DMA1_DTERR6_FLAG)
+#define CLEAR_MASK (DMA1_GL3_FLAG | DMA1_GL4_FLAG | DMA1_GL5_FLAG | DMA1_GL6_FLAG)
 
-/* Private functions prototypes ---------------------------------------------*/
+static bool in_flight;
+static bool prepared;
+
 // 计算DShot数据包校验和（对12位数据计算4位校验和）
 static uint8_t dshot600_calc_checksum(uint16_t packet)
 {
@@ -33,83 +41,6 @@ static uint8_t dshot600_calc_checksum(uint16_t packet)
         temp >>= 4;
     }
     return checksum & 0x0F;
-}
-
-/* Exported functions --------------------------------------------------------*/
-/**
- * @brief  DShot600初始化（定时器+DMA）
- * @param  无
- * @retval 无
- */
-bool dshot600_init(void)
-{
-
-    // 初始化DMA缓冲区
-    // 16 个零位构成停机帧，末尾额外的 0 占空比用于空闲。
-    for (uint8_t ch = 0; ch < DSHOT_CHANNEL_MAX; ch++)
-    {
-        for (uint8_t i = 0; i < DSHOT_DMA_BUFFER_SIZE; i++)
-        {
-            dshot_dma_buffer[ch][i] = DSHOT600_BIT_0_CCR;
-        }
-        dshot_dma_buffer[ch][DSHOT_PACKET_LENGTH] = 0;
-    }
-
-    // 1. 确保TMR3时钟使能（APB1）
-    crm_periph_clock_enable(CRM_TMR3_PERIPH_CLOCK, TRUE);
-
-    // 2. 确保TMR4时钟使能（APB1）
-    crm_periph_clock_enable(CRM_TMR4_PERIPH_CLOCK, TRUE);
-
-    // 3. 确保DMA1时钟使能
-    crm_periph_clock_enable(CRM_DMA1_PERIPH_CLOCK, TRUE);
-
-    // 5. 确保GPIOB时钟使能
-    crm_periph_clock_enable(CRM_GPIOB_PERIPH_CLOCK, TRUE);
-
-    nvic_irq_enable(DMA1_Channel3_IRQn, 0, 0);
-    nvic_irq_enable(DMA1_Channel4_IRQn, 0, 0);
-    nvic_irq_enable(DMA1_Channel5_IRQn, 0, 0);
-    nvic_irq_enable(DMA1_Channel6_IRQn, 0, 0);
-    rt_thread_mdelay(100);
-
-    // 配置并启用DMA通道1（TMR3_CH1）
-
-    wk_dma1_channel3_init();
-    wk_dma1_channel4_init();
-    wk_dma1_channel5_init();
-    wk_dma1_channel6_init();
-
-    wk_dma_channel_config(DSHOT_DMA_CHANNEL_1,
-                          (uint32_t)DSHOT_TMR3_CH1_CCR,
-                          (uint32_t)dshot_dma_buffer[0],
-                          DSHOT_BITBANG_DMA_BUFFER_SIZE);
-    dma_channel_enable(DSHOT_DMA_CHANNEL_1, TRUE);
-
-    wk_dma_channel_config(DSHOT_DMA_CHANNEL_2,
-                          (uint32_t)DSHOT_TMR3_CH2_CCR,
-                          (uint32_t)dshot_dma_buffer[1],
-                          DSHOT_BITBANG_DMA_BUFFER_SIZE);
-    dma_channel_enable(DSHOT_DMA_CHANNEL_2, TRUE);
-
-    wk_dma_channel_config(DSHOT_DMA_CHANNEL_3,
-                          (uint32_t)DSHOT_TMR4_CH1_CCR,
-                          (uint32_t)dshot_dma_buffer[2],
-                          DSHOT_BITBANG_DMA_BUFFER_SIZE);
-    dma_channel_enable(DSHOT_DMA_CHANNEL_3, TRUE);
-
-    wk_dma_channel_config(DSHOT_DMA_CHANNEL_4,
-                          (uint32_t)DSHOT_TMR4_CH2_CCR,
-                          (uint32_t)dshot_dma_buffer[3],
-                          DSHOT_BITBANG_DMA_BUFFER_SIZE);
-    dma_channel_enable(DSHOT_DMA_CHANNEL_4, TRUE);
-
-    wk_tmr3_init();
-    wk_tmr4_init();
-
-    rt_thread_mdelay(5);
-
-    return true;
 }
 
 /**
@@ -177,123 +108,103 @@ static void dshot600_fill_dma_buffer(uint16_t *dma_buf, uint16_t packet)
     dma_buf[DSHOT_PACKET_LENGTH] = 0;
 }
 
-/**
- * @brief  发送DShot数据包（启动DMA传输）
- * @param  channel: 通道号
- * @param  value: 油门值(48-2047)或命令值(0-47)
- * @retval 无
- */
-void dshot600_send_packet(dshot_channel_e channel, uint16_t value)
+/* Only the control worker stages frames. No ISR rewrites compare values.
+ * Normal frame time is 17 / 600 kHz = 28.33 us. The bounded wait is only
+ * needed when a stop follows a recent send, or a DMA channel has stalled. */
+static bool finish_previous(void)
 {
-    if ((unsigned)channel >= DSHOT_CHANNEL_MAX)
-        return;
-
-    // 更新通道状态
-    channel_throttle[channel] = value;
-
-    // 1. 构建数据包
-    uint16_t packet = dshot600_compose_packet(value, channel_telemetry[channel]);
-    // 2. 填充DMA缓冲区
-    dshot600_fill_dma_buffer(dshot_dma_buffer[channel], packet);
-    // 3. 根据通道选择对应的DMA和定时器寄存器
-    // 在Normal模式下，需要先禁用DMA通道，重新配置后再启用
-    switch (channel)
+    bool ok = true;
+    if (in_flight)
     {
-    case DSHOT_CHANNEL_1:
-        dma_channel_enable(DSHOT_DMA_CHANNEL_1, FALSE); // 先禁用
-        wk_dma_channel_config(DSHOT_DMA_CHANNEL_1,
-                              (uint32_t)DSHOT_TMR3_CH1_CCR,
-                              (uint32_t)dshot_dma_buffer[channel],
-                              DSHOT_BITBANG_DMA_BUFFER_SIZE);
-        dma_channel_enable(DSHOT_DMA_CHANNEL_1, TRUE); // 重新启用
-        break;
-
-    case DSHOT_CHANNEL_2:
-        dma_channel_enable(DSHOT_DMA_CHANNEL_2, FALSE); // 先禁用
-        wk_dma_channel_config(DSHOT_DMA_CHANNEL_2,
-                              (uint32_t)DSHOT_TMR3_CH2_CCR,
-                              (uint32_t)dshot_dma_buffer[channel],
-                              DSHOT_BITBANG_DMA_BUFFER_SIZE);
-        dma_channel_enable(DSHOT_DMA_CHANNEL_2, TRUE); // 重新启用
-        break;
-
-    case DSHOT_CHANNEL_3:
-        dma_channel_enable(DSHOT_DMA_CHANNEL_3, FALSE); // 先禁用
-        wk_dma_channel_config(DSHOT_DMA_CHANNEL_3,
-                              (uint32_t)DSHOT_TMR4_CH1_CCR,
-                              (uint32_t)dshot_dma_buffer[channel],
-                              DSHOT_BITBANG_DMA_BUFFER_SIZE);
-        dma_channel_enable(DSHOT_DMA_CHANNEL_3, TRUE); // 重新启用
-        break;
-
-    case DSHOT_CHANNEL_4:
-        dma_channel_enable(DSHOT_DMA_CHANNEL_4, FALSE); // 先禁用
-        wk_dma_channel_config(DSHOT_DMA_CHANNEL_4,
-                              (uint32_t)DSHOT_TMR4_CH2_CCR,
-                              (uint32_t)dshot_dma_buffer[channel],
-                              DSHOT_BITBANG_DMA_BUFFER_SIZE);
-        dma_channel_enable(DSHOT_DMA_CHANNEL_4, TRUE); // 重新启用
-        break;
-
-    default:
-        break;
+        const uint32_t start = DWT->CYCCNT;
+        unsigned spins = 12000U;
+        for (;;)
+        {
+            const uint32_t flags = DMA1->sts;
+            if (flags & ERROR_MASK)
+            {
+                ok = false;
+                break;
+            }
+            if ((flags & COMPLETE_MASK) == COMPLETE_MASK)
+                break;
+            if (!--spins || (uint32_t)(DWT->CYCCNT - start) >= SystemCoreClock / 25000U)
+            {
+                ok = false;
+                break;
+            }
+        }
     }
+    for (unsigned i = 0; i < DSHOT_CHANNEL_MAX; ++i)
+    {
+        dma_channel_enable(channels[i], FALSE);
+        if (channels[i]->ctrl_bit.chen || (in_flight && dma_data_number_get(channels[i])))
+            ok = false;
+    }
+    in_flight = false;
+    dma_flag_clear(CLEAR_MASK);
+    if (!ok)
+        for (unsigned i = 0; i < DSHOT_CHANNEL_MAX; ++i)
+            *outputs[i] = 0;
+    return ok;
 }
 
-/**
- * @brief  停止电机（发送0命令）
- * @param  channel: 通道号
- * @retval 无
- */
-void dshot600_motor_stop(dshot_channel_e channel)
+bool dshot600_prepare(const uint16_t values[DSHOT_CHANNEL_MAX])
 {
-    dshot600_send_packet(channel, DSHOT_CMD_MOTOR_STOP);
+    prepared = false;
+    if (!finish_previous())
+        return false;
+    for (unsigned i = 0; i < DSHOT_CHANNEL_MAX; ++i)
+    {
+        uint16_t value = values[i];
+        if ((value && value < DSHOT_THROTTLE_MIN) || value > DSHOT_THROTTLE_MAX)
+            return false;
+        dshot600_fill_dma_buffer(dshot_dma_buffer[i], dshot600_compose_packet(value, 0));
+        wk_dma_channel_config(channels[i], (uint32_t)outputs[i],
+                              (uint32_t)dshot_dma_buffer[i], DSHOT_BITBANG_DMA_BUFFER_SIZE);
+    }
+    __DMB();
+    prepared = true;
+    return true;
 }
 
-/**
- * @brief  电调鸣叫测试
- * @param  channel: 通道号
- * @param  beep_type: 鸣叫类型(1-5)
- * @retval 无
- */
-void dshot600_beeper(dshot_channel_e channel, uint8_t beep_type)
+/* Called inside the short, final deadline check. No encoding or waits here. */
+void dshot600_commit(void)
 {
-    if (beep_type < 1 || beep_type > 5)
+    if (!prepared)
         return;
-
-    dshot600_send_packet(channel, DSHOT_CMD_BEEP_1 - 1 + beep_type);
+    prepared = false;
+    in_flight = true;
+    for (unsigned i = 0; i < DSHOT_CHANNEL_MAX; ++i)
+        dma_channel_enable(channels[i], TRUE);
 }
 
-/**
- * @brief  设置旋转方向
- * @param  channel: 通道号
- * @param  direction: 方向(7或8，或20或21)
- * @retval 无
- */
-void dshot600_set_rotation_direction(dshot_channel_e channel, uint8_t direction)
+bool dshot600_init(void)
 {
-    if (direction == 1)
-        dshot600_send_packet(channel, DSHOT_CMD_ROTATION_DIR_1);
-    else if (direction == 2)
-        dshot600_send_packet(channel, DSHOT_CMD_ROTATION_DIR_2);
-    else if (direction == 3)
-        dshot600_send_packet(channel, DSHOT_CMD_ROTATION_DIR_1_2);
-    else if (direction == 4)
-        dshot600_send_packet(channel, DSHOT_CMD_ROTATION_DIR_2_2);
-}
+    crm_periph_clock_enable(CRM_TMR3_PERIPH_CLOCK, TRUE);
+    crm_periph_clock_enable(CRM_TMR4_PERIPH_CLOCK, TRUE);
+    crm_periph_clock_enable(CRM_DMA1_PERIPH_CLOCK, TRUE);
+    crm_periph_clock_enable(CRM_GPIOB_PERIPH_CLOCK, TRUE);
 
-/**
- * @brief  LED控制
- * @param  channel: 通道号
- * @param  led_num: LED编号(1-3)
- * @param  on_off: 开关状态
- * @retval 无
- */
-void dshot600_led_control(dshot_channel_e channel, uint8_t led_num, uint8_t on_off)
-{
-    if (led_num < 1 || led_num > 3)
-        return;
-
-    uint8_t cmd_base = on_off ? DSHOT_CMD_LED_1_ON : DSHOT_CMD_LED_1_OFF;
-    dshot600_send_packet(channel, cmd_base + (led_num - 1) * 2);
+    /* Completion is checked in the next batch, not in 4 interrupts per frame. */
+    nvic_irq_disable(DMA1_Channel3_IRQn);
+    nvic_irq_disable(DMA1_Channel4_IRQn);
+    nvic_irq_disable(DMA1_Channel5_IRQn);
+    nvic_irq_disable(DMA1_Channel6_IRQn);
+    rt_thread_mdelay(100);
+    wk_dma1_channel3_init();
+    wk_dma1_channel4_init();
+    wk_dma1_channel5_init();
+    wk_dma1_channel6_init();
+    for (unsigned i = 0; i < DSHOT_CHANNEL_MAX; ++i)
+        dma_interrupt_enable(channels[i], DMA_FDT_INT, FALSE);
+    in_flight = false;
+    const uint16_t zero[DSHOT_CHANNEL_MAX] = {0};
+    if (!dshot600_prepare(zero))
+        return false;
+    dshot600_commit();
+    wk_tmr3_init();
+    wk_tmr4_init();
+    rt_thread_mdelay(5);
+    return finish_previous();
 }

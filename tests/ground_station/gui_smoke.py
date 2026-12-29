@@ -113,6 +113,10 @@ def run(x):
     assert x.diag_fields["jitter_max"].cget("text") == "5.0 µs"
     x._text("missed=3 spi_errors=4 telemetry_missed=5", time.monotonic())
     assert str(x.diag_fields["spi_errors"].cget("text")) == "4"
+    x._text("imu_empty=123 imu_stale=2 stale_output=1 dshot_errors=4", time.monotonic())
+    for key, count in (("imu_empty", 123), ("imu_stale", 2), ("stale_output", 1), ("dshot_errors", 4)):
+        assert str(x.diag_fields[key].cget("text")) == str(count)
+    assert x.diag_fields["imu_empty"].cget("fg") != x.diag_fields["imu_stale"].cget("fg")
     for i in range(405):
         x.log_message(str(i), notice=False)
     assert int(x.log_text.index("end-1c").split(".")[0]) <= 401

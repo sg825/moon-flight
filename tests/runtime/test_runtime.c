@@ -25,7 +25,7 @@ static rt_tick_t rt_tick_get(void) { return mock_tick; }
 enum { PERIOD = 36000, WAKE = 32, IRQ_ENTRY = 12 };
 static entry_fn worker;
 static void *worker_arg;
-static uint16_t commands[4];
+static uint16_t commands[4], staged[4];
 static unsigned packet_count, imu_reads, imu_updates, rx_reads;
 static elrsDev_t input;
 static bool link_valid, nav_valid;
@@ -235,14 +235,25 @@ static int rt_sem_take(rt_sem_t sem, int timeout)
     return RT_EOK;
 }
 
-bool IMU_Prepare_Data(void)
+imu_sample_result_t IMU_Read_Sample(void)
 {
     assert(!irq_masked && !in_irq);
     ++imu_reads;
     DWT->CYCCNT += 10;
     if (event == 'E' || event == 'B')
         DWT->CYCCNT += PERIOD - WAKE - 40U + (event == 'B');
-    return event != 'P';
+    if (event == 'S')
+    {
+        // Two more hardware ticks during the same sensor transaction.
+        for (int i = 0; i < 2; ++i)
+        {
+            DWT->CYCCNT = next_irq;
+            next_irq += PERIOD;
+            irq(1);
+        }
+    }
+    return event == 'P' ? IMU_SAMPLE_ERROR :
+           event == 'N' ? IMU_SAMPLE_NONE : IMU_SAMPLE_NEW;
 }
 
 bool IMUupdate(FLOAT_XYZ *gyro, FLOAT_XYZ *acc, FLOAT_ANGLE *angle)
@@ -255,8 +266,9 @@ bool IMUupdate(FLOAT_XYZ *gyro, FLOAT_XYZ *acc, FLOAT_ANGLE *angle)
     return event != 'F';
 }
 
-bool rx_get_snapshot(elrsDev_t *out)
+bool rx_get_control_snapshot(elrsDev_t *out, bool armed)
 {
+    assert(armed == g_flight_control.armed);
     ++rx_reads;
     *out = input;
     return link_valid;
@@ -270,12 +282,49 @@ bool position_get_snapshot(float *north, float *east, float *alt)
     return nav_valid;
 }
 
-void dshot600_send_packet(dshot_channel_e channel, uint16_t cmd)
+static bool require_zero, reject_batch;
+bool dshot600_prepare(const uint16_t values[4])
 {
-    assert((unsigned)channel == (packet_count % 4) && cmd <= DSHOT_THROTTLE_MAX);
-    commands[channel] = cmd;
-    ++packet_count;
-    DWT->CYCCNT += 5;
+    assert(!irq_masked);
+    if (reject_batch)
+    {
+        reject_batch = false;
+        return false;
+    }
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        assert(values[i] <= DSHOT_THROTTLE_MAX);
+        staged[i] = values[i];
+        DWT->CYCCNT += 5;
+    }
+    if (event == 'X' && values[0])
+    {
+        // A backlog appears *after* PID, while motor words are being staged.
+        event = '.';
+        for (int i = 0; i < 2; ++i)
+        {
+            DWT->CYCCNT = next_irq;
+            next_irq += PERIOD;
+            irq(1);
+        }
+    }
+    return true;
+}
+
+void dshot600_commit(void)
+{
+    assert(irq_masked);
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        if (require_zero) assert(staged[i] == 0);
+        commands[i] = staged[i];
+    }
+    packet_count += 4;
+}
+
+static void step_now(flight_control_t *fc)
+{
+    assert(control_step(fc, missed, DWT->CYCCNT, PERIOD));
 }
 
 static void check_boot(char fail, bool expected, const char *order)
@@ -339,10 +388,10 @@ static void arm_from_idle(void)
     input.ch3_throttle = -1000;
     input.ch7_mode = -1000;
     input.ch5_arm = -1000;
-    control_step(&g_flight_control);
+    step_now(&g_flight_control);
     expect_stop();
     input.ch5_arm = 1000;
-    control_step(&g_flight_control);
+    step_now(&g_flight_control);
     assert(g_flight_control.armed);
 }
 
@@ -357,7 +406,7 @@ static void test_control(void)
     Gyr_filt = (FLOAT_XYZ){0.1f, -0.2f, -0.3f};
     Att_Angle = (FLOAT_ANGLE){2,3,4};
     nav_valid = true;
-    control_step(fc);
+    step_now(fc);
     assert(fc->armed && fc->mode == FLIGHT_MODE_ACRO);
     assert(fabsf(fc->rc_roll - 0.2f) < 1e-6f && fabsf(fc->rc_pitch + 0.1f) < 1e-6f);
     assert(fabsf(fc->rc_yaw - 0.03f) < 1e-6f && fc->rc_throttle == 0.5f);
@@ -370,15 +419,15 @@ static void test_control(void)
         assert(commands[i] == flight_motor_command(fc->motor[3-i],true));
     assert(commands[0] != commands[3]);
     input.ch7_mode = 1000;
-    control_step(fc);
+    step_now(fc);
     assert(fc->mode == FLIGHT_MODE_ANGLE && fc->hold_inhibited);
     link_valid = false;
-    control_step(fc);
+    step_now(fc);
     expect_stop();
     link_valid = true;
     input.ch7_mode = -1000;
     input.ch3_throttle = -1000;
-    control_step(fc);
+    step_now(fc);
     expect_stop();
     Gyr_filt = (FLOAT_XYZ){0};
     Att_Angle = (FLOAT_ANGLE){0};
@@ -390,6 +439,7 @@ static void run_script(const char *events)
     packet_count = imu_reads = imu_updates = rx_reads = 0;
     missed = max_cycles = bad_samples = timeouts = late_wakes = 0;
     wake_max = response_max = jitter_max = over_budget = 0;
+    empty_samples = empty_faults = stale_controls = dshot_errors = 0;
     next_irq = UINT32_MAX - 15U;
     script = events;
     if (setjmp(done) == 0)
@@ -478,6 +528,40 @@ static void test_timing(void)
     puts("PASS IRQ timestamps, early jitter, response budget boundary and interrupt/timeout hand-offs");
 }
 
+static void test_inflight_faults(void)
+{
+    arm_from_idle();
+    mock_tick = 123;
+    run_script(".N.");
+    assert(imu_reads == 3 && imu_updates == 2 && rx_reads == 1);
+    assert(empty_samples == 1 && !bad_samples && g_flight_control.armed);
+    mock_tick += 10;
+    run_script("NNNNNNN");
+    assert(!flight_imu_fresh() && !imu_updates && !packet_count);
+    run_script(".NNNNNNNN");
+    assert(empty_faults == 1 && bad_samples == 1 && !rx_reads);
+    expect_stop();
+    puts("PASS no DRDY never refreshes age or integrates twice, 8 empty polls cut off output");
+
+    const char *faults[] = {".S.", ".X."};
+    for (int i = 0; i < 2; ++i)
+    {
+        arm_from_idle();
+        require_zero = true;
+        run_script(faults[i]);
+        require_zero = false;
+        assert(stale_controls == 1 && missed == 1 && !flight_imu_fresh());
+        expect_stop();
+    }
+    arm_from_idle();
+    require_zero = reject_batch = true;
+    run_script("..");
+    require_zero = false;
+    assert(dshot_errors == 1 && packet_count == 4);
+    expect_stop();
+    puts("PASS no stale motor command during acquisition or staging overrun, DMA fault disarms");
+}
+
 static void test_status(void)
 {
     run_script(".W");
@@ -487,6 +571,7 @@ static void test_status(void)
     assert(strstr(status, "over_budget=0 rx_missed=13 nav_missed=14"));
     assert(strstr(status, "telemetry_missed=15 telemetry_errors=16"));
     assert(strstr(status, "uart_overflows=11 spi_errors=12"));
+    assert(strstr(status, "imu_empty=0 imu_stale=0 stale_output=0 dshot_errors=0"));
     status[0] = 0;
     missed = max_cycles = bad_samples = timeouts = late_wakes = UINT32_MAX;
     wake_max = response_max = jitter_max = over_budget = UINT32_MAX;
@@ -503,6 +588,7 @@ int main(void)
     test_control();
     test_worker();
     test_timing();
+    test_inflight_faults();
     test_status();
     return 0;
 }

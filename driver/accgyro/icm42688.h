@@ -48,16 +48,18 @@
 // 数据寄存器
 #define ICM42688P_RA_GYRO_DATA_X1  0x25 // 陀螺仪数据起始地址
 #define ICM42688P_RA_ACCEL_DATA_X1 0x1F // 加速度计数据起始地址
-#define ICM42688P_RA_TEMP_DATA1    0x1E // 温度数据起始地址
+#define ICM42688P_RA_TEMP_DATA1    0x1D // 温度数据起始地址
+#define ICM42688P_RA_INT_STATUS    0x2D
+#define ICM42688P_DATA_RDY_INT     (1U << 3)
+#define ICM42688P_RESET_DONE_INT   (1U << 4)
+#define ICM42688P_RA_INT_CONFIG1   0x64
+#define ICM42688P_INT_TPULSE_8US   (1U << 6)
+#define ICM42688P_INT_TDEASSERT_DISABLE (1U << 5)
+#define ICM42688P_INT_ASYNC_RESET  (1U << 4)
 
 // WHO AM I
 #define ICM42688P_RA_WHO_AM_I    0x75
 #define ICM42688P_WHO_AM_I_CONST 0x47 // ICM42688P的ID
-
-// 修复陀螺仪卡顿相关
-#define ICM42688P_INTF_CONFIG1    0x4D
-#define INTF_CONFIG1_AFSR_MASK    0xC0
-#define INTF_CONFIG1_AFSR_DISABLE 0x40
 
 /************************ 数据结构定义 ************************/
 
@@ -89,14 +91,16 @@ struct accgyroDev_s
     /* 数据缓存 */
     int16_t gyroData[3];
     int16_t accData[3];
-    int16_t gyroData_offset[3];
+    float   gyroData_offset[3]; // LSB，保留静止均值的小数部分
     int16_t accData_offset[3];
+    float   gravity[3];        // 校准静止段的平均加速度，单位 g
     float   tempData;
 
     /* 函数指针 */
     bool (*init)(struct accgyroDev_s *);
     bool (*readGyro)(struct accgyroDev_s *);
     bool (*readAcc)(struct accgyroDev_s *);
+    bool (*poll)(struct accgyroDev_s *, bool *fresh);
     bool (*clear_offset)(struct accgyroDev_s *);
 };
 
@@ -121,6 +125,7 @@ typedef struct
 extern accgyroDev_t g_icm_accgyro; // 惯导设备实例
 
 bool accgyro_init(accgyroDev_t *dev);
+bool icm42688_poll(accgyroDev_t *dev, bool *fresh);
 bool icm42688_read_sample(accgyroDev_t *dev);
 bool icm42688_calibrate(accgyroDev_t *dev, bool level);
 

@@ -88,7 +88,7 @@ struct gpsDev_s
     // 初始化函数
     bool (*init)(gpsDev_t *);
 
-    // 更新函数（由串口中断调用）
+    // 直接输入单字节时使用当前时刻。UART FIFO 由位置线程通过 bz121_poll 读取。
     void (*update)(gpsDev_t *, uint8_t byte);
 
     // 数据就绪检查
@@ -113,5 +113,8 @@ bool gps_init(gpsDev_t *gps);
  * @retval UART设备指针
  */
 rt_device_t bz121_get_uart_dev(void);
+
+/* 每次最多处理一个 FIFO。轮询超时、读错误时清除残帧并使定位失效。 */
+bool bz121_poll(gpsDev_t *gps, rt_device_t uart);
 
 #endif /* _GPS_H_ */

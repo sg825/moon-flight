@@ -417,6 +417,12 @@
  * UART output while interrupts are disabled or the SPI bus is locked. */
 #define MOON_IO_ERROR_COUNTERS
 
+/* A live control loop owns the motor and sensor pins. Keep unrestricted
+ * GPIO and system reset commands in the standalone SD bench build only. */
+#ifndef MOON_SD_BENCH
+#define MOON_FLIGHT_CONSOLE
+#endif
+
 /* Onboard Peripheral Drivers */
 
 #define BSP_USING_SERIAL

@@ -1,4 +1,5 @@
 #include "elrs.h"
+#include "flight_control.h"
 #include "flight_schedule.h"
 #include <string.h>
 
@@ -42,7 +43,16 @@ static uint8_t crsf_calc_checksum(const uint8_t *buf, uint16_t len)
 /* 只有接收线程写通道。解包、缩放、CRC 和串口操作都在调度锁之外。 */
 static void publish_channels(elrsDev_t *dev, const elrsDev_t *sample)
 {
+    const int16_t *ch = sample->scaled_channels;
+    const bool stop = !sample->is_connected || ch[4] <= 500 ||
+        (uint32_t)(sample->last_update_time - dev->last_update_time) >= ELRS_TIMEOUT_MS;
+    const bool unsafe = ch[4] > 500 && (ch[2] > FC_ARM_THROTTLE_MAX || ch[6] > 500 ||
+        abs(ch[0]) > FC_ARM_CENTER_MAX || abs(ch[1]) > FC_ARM_CENTER_MAX ||
+        abs(ch[3]) > FC_ARM_CENTER_MAX);
     rt_enter_critical();
+    /* 不能让下一帧覆盖停机或不合规解锁事件，即使两帧分属不同次轮询。 */
+    dev->pending_stop |= stop;
+    dev->pending_unsafe_arm |= unsafe;
     memcpy(dev->raw_channels, sample->raw_channels, sizeof(dev->raw_channels));
     memcpy(dev->scaled_channels, sample->scaled_channels, sizeof(dev->scaled_channels));
     dev->ch1_roll     = sample->scaled_channels[0];
@@ -69,23 +79,43 @@ static void invalidate_receiver(elrsDev_t *dev)
     publish_channels(dev, &safe);
 }
 
-bool rx_get_snapshot(elrsDev_t *out)
+static bool get_snapshot(elrsDev_t *out, bool control, bool armed)
 {
     if (!out || out == &g_elrs_receiver)
         return false;
 
     rt_enter_critical();
     *out = g_elrs_receiver;
+    if (control)
+    {
+        g_elrs_receiver.pending_stop = false;
+        g_elrs_receiver.pending_unsafe_arm = false;
+    }
     rt_exit_critical();
 
-    /* 即使接收线程被延迟，控制线程也会独立检查帧龄。 */
-    if (!out->is_connected ||
-        (uint32_t)(rt_tick_get_millisecond() - out->last_update_time) >= ELRS_TIMEOUT_MS)
+    /* 最新帧仍在锁定位时直接交给控制器处理。若已被高位覆盖，强制锁定且
+     * 不授予解锁许可。正常飞行时的油门、模式与摇杆动作不属于解锁请求。 */
+    const bool inhibit = control && out->ch5_arm > 500 &&
+        (out->pending_stop || (!armed && out->pending_unsafe_arm));
+    const uint32_t now = rt_tick_get_millisecond();
+    if (!out->is_connected || inhibit ||
+        now - out->last_poll_ms >= ELRS_MAX_POLL_GAP_MS ||
+        now - out->last_update_time >= ELRS_TIMEOUT_MS)
     {
         invalidate_receiver(out);
         return false;
     }
     return true;
+}
+
+bool rx_get_snapshot(elrsDev_t *out)
+{
+    return get_snapshot(out, false, false);
+}
+
+bool rx_get_control_snapshot(elrsDev_t *out, bool armed)
+{
+    return get_snapshot(out, true, armed);
 }
 
 static void decode_channels(elrsDev_t *dev, uint32_t now)
@@ -162,10 +192,11 @@ static bool elrs_read_channels(elrsDev_t *dev)
         return false;
 
     uint32_t now = rt_tick_get_millisecond();
-    /* 轮询超出 FIFO 时间预算时，丢弃积压及残帧。旧数据不能用当前时刻
-     * 重新计时，失联保护始终基于最后一帧正常接收时间。 */
-    bool discard = (uint32_t)(now - dev->last_poll_ms) >= ELRS_MAX_POLL_GAP_MS;
-    dev->last_poll_ms = now;
+    /* 积压中可能含有唯一的锁定帧。先停机再清队列，不能续用上次油门。 */
+    const bool discard = dev->flush_required || now - dev->last_poll_ms >= ELRS_MAX_POLL_GAP_MS;
+    const uint32_t budget_start = discard ? now : dev->last_poll_ms;
+    if (discard)
+        invalidate_receiver(dev);
     if (discard || (uint32_t)(now - dev->crsf_last_byte_ms) >= CRSF_FRAME_TIMEOUT_MS)
         dev->crsf_pos = 0;
 
@@ -174,9 +205,11 @@ static bool elrs_read_channels(elrsDev_t *dev)
     for (unsigned i = 0; i < ELRS_RX_BUFFER_SIZE / sizeof(buffer); ++i)
     {
         rt_ssize_t n = rt_device_read(dev->uart_dev, 0, buffer, sizeof(buffer));
-        if (n < 0 || n > (rt_ssize_t)sizeof(buffer))
+        if (n < 0 || n > (rt_ssize_t)sizeof(buffer) ||
+            rt_tick_get_millisecond() - budget_start >= ELRS_MAX_POLL_GAP_MS)
         {
             dev->crsf_pos = 0;
+            dev->flush_required = true;
             invalidate_receiver(dev);
             return false;
         }
@@ -189,6 +222,8 @@ static bool elrs_read_channels(elrsDev_t *dev)
         if (n < (rt_ssize_t)sizeof(buffer))
             break;
     }
+    dev->last_poll_ms = now;
+    dev->flush_required = false;
     if (dev->is_connected && (uint32_t)(now - dev->last_update_time) >= ELRS_TIMEOUT_MS)
         invalidate_receiver(dev);
     return received;
@@ -208,6 +243,7 @@ static void elrs_update_thread_entry(void *parameter)
 static bool elrs_receiver_init(elrsDev_t *dev)
 {
     dev->crsf_pos = 0;
+    dev->flush_required = dev->pending_stop = dev->pending_unsafe_arm = false;
     dev->last_update_time = 0;
     invalidate_receiver(dev);
 

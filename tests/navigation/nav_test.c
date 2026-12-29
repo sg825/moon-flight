@@ -49,10 +49,10 @@ static void feed(const uint8_t *frame, size_t len)
         g_bz121_gps.update(&g_bz121_gps,frame[i]);
 }
 
-static void packet(uint32_t tow, uint8_t fix, uint8_t flags, uint16_t dop,
-                   int corrupt_offset, size_t n)
+static void make_packet(uint8_t *frame, uint32_t tow, uint8_t fix, uint8_t flags, uint16_t dop)
 {
-    uint8_t frame[100] = {0xB5,0x62,1,7,92,0};
+    static const uint8_t header[100] = {0xB5,0x62,1,7,92,0};
+    memcpy(frame, header, sizeof(header));
     uint8_t *p = frame + 6;
     memcpy(p, &tow, 4);
     p[20] = fix;
@@ -66,9 +66,110 @@ static void packet(uint32_t tow, uint8_t fix, uint8_t flags, uint16_t dop,
         frame[98] += frame[i];
         frame[99] += frame[98];
     }
+}
+
+static void packet(uint32_t tow, uint8_t fix, uint8_t flags, uint16_t dop,
+                   int corrupt_offset, size_t n)
+{
+    uint8_t frame[100];
+    make_packet(frame,tow,fix,flags,dop);
     if (corrupt_offset >= 0)
         frame[corrupt_offset] ^= 1;
     feed(frame,n);
+}
+
+static void test_time_resync(void)
+{
+    gpsDev_t *gps = &g_bz121_gps;
+    assert(gps_init(gps));
+    packet(0,0,0,0,-1,100);
+    packet(100,3,0,150,-1,100);
+    packet(200,3,1,0,-1,100);
+    assert(!gps->data_ready(gps));
+    for (uint32_t i = 0; i < 100; ++i)
+    {
+        uint32_t tow = 432000000U + 100U*i;
+        clock_ms += 100;
+        packet(tow,3,1,150,-1,100);
+        assert(gps->data_ready(gps) && gps->data.itow_ms == tow);
+    }
+    assert(gps_init(gps));
+    clock_ms = UINT32_MAX - 250U;
+    packet(100000,3,1,150,-1,100);
+    uint32_t stamp = gps->data.update_ms;
+    clock_ms += 499;
+    packet(200,3,1,150,-1,100);
+    assert(gps->data_ready(gps) && gps->data.update_ms == stamp);
+    ++clock_ms;
+    packet(100000,3,1,150,-1,100);
+    packet(300,3,1,150,-1,100);
+    packet(300,3,1,150,-1,100);
+    assert(!gps->data_ready(gps) && gps->data.update_ms == stamp);
+    clock_ms += 100;
+    packet(400,3,1,150,-1,100);
+    assert(gps->data_ready(gps) && gps->data.itow_ms == 400);
+    puts("PASS untrusted startup time, 100 second-half-week fixes, timeout and confirmed iTOW resync");
+}
+
+static void test_uart_fifo(void)
+{
+    float n,e,a;
+    gpsDev_t *gps = &g_bz121_gps;
+    clock_ms = UINT32_MAX - 100U;
+    position_sensor_init();
+    rt_device_t uart = bz121_get_uart_dev();
+    last_loop_ms = clock_ms;
+    make_packet(uart_fifo,100,3,1,140);
+    uart_queued = 100;
+    clock_ms += 600;
+    position_poll(uart);
+    assert(!uart_queued && !gps->data.sequence);
+    clock_ms += 10;
+    position_poll(uart);
+    assert(g_bmp280_baro.valid && !position_get_snapshot(&n,&e,&a));
+
+    uint32_t earliest = clock_ms;
+    make_packet(uart_fifo,200,3,1,140);
+    uart_queued = 100;
+    clock_ms += 5;
+    position_poll(uart);
+    assert(gps->data.update_ms == earliest && position_get_snapshot(&n,&e,&a));
+    uint8_t frame[100];
+    make_packet(frame,300,3,1,140);
+    memcpy(uart_fifo,frame,50);
+    uart_queued = 50;
+    clock_ms += 5;
+    position_poll(uart);
+    clock_ms += 44;
+    position_poll(uart);
+    assert(!gps->data_ready(gps) && !position_get_snapshot(&n,&e,&a));
+    memcpy(uart_fifo,frame + 50,50);
+    uart_queued = 50;
+    clock_ms += 5;
+    position_poll(uart);
+    assert(!gps->data_ready(gps) && gps->data.itow_ms == 200);
+
+    make_packet(uart_fifo,400,3,1,140);
+    uart_queued = 100;
+    uart_error = 1;
+    position_poll(uart);
+    uart_error = 0;
+    position_poll(uart);
+    assert(!uart_queued && !gps->data_ready(gps));
+    make_packet(uart_fifo,500,3,1,140);
+    uart_queued = 100;
+    uart_delay = 44;
+    position_poll(uart);
+    position_poll(uart);
+    assert(!uart_queued && !gps->data_ready(gps));
+    make_packet(uart_fifo,600,3,1,140);
+    uart_queued = 100;
+    clock_ms += 43;
+    position_poll(uart);
+    assert(gps->data_ready(gps) && gps->data.itow_ms == 600);
+    for (int i=0; i<3; ++i) {clock_ms += 10; position_poll(uart);}
+    assert(position_get_snapshot(&n,&e,&a));
+    puts("PASS stale UART FIFO, conservative timestamp, 43/44ms cutoff, split/error discard and recovery");
 }
 
 static void test_ubx(void)
@@ -185,6 +286,8 @@ static void test_snapshot(void)
 int main(void)
 {
     test_ubx();
+    test_time_resync();
+    test_uart_fifo();
     test_ekf();
     test_snapshot();
     uart_error = 0;

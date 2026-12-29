@@ -6,6 +6,7 @@ flight_control_t g_flight_control;
 float rate_limit_max = 360.0f;
 #define THROTTLE_MIN 0.15f
 #define THROTTLE_MAX 1.0f
+#define MOTOR_IDLE 0.05f
 #define MAX_ANGLE 45.0f
 
 // 限幅
@@ -18,21 +19,52 @@ static float constrain(float value, float min_val, float max_val)
     return value;
 }
 
-// 条件积分抗饱和，切换模式后首次采样不产生微分尖峰。
-static float pid_calculate(pid_controller_t *pid, float target, float current, float dt)
+// 对测量值微分，避免摇杆阶跃产生脉冲。使用上拍积分，本拍在已知输出余量后积分。
+static float pid_output(pid_controller_t *pid, float error, float current, float dt)
 {
-    const float error = target - current;
-    const float derivative = pid->has_prev ? (error - pid->prev) / dt : 0.0f;
-    const float next = pid->ki == 0 ? 0 : pid->sum + error * dt;
-    const float raw = pid->kp * error + pid->ki * next + pid->kd * derivative;
-    if (!isfinite(raw) || !isfinite(next))
+    const float derivative = pid->has_prev && pid->kd != 0 ? (pid->prev - current) / dt : 0.0f;
+    const float raw = pid->kp * error + pid->sum + pid->kd * derivative;
+    if (!isfinite(raw) || !isfinite(pid->ki))
         return NAN;
-    if (fabsf(raw) <= pid->limit || raw * error < 0)
-        pid->sum = next;
-    pid->prev = error;
+    pid->prev = current;
     pid->has_prev = true;
     pid->output = constrain(raw, -pid->limit, pid->limit);
     return pid->output;
+}
+
+static float pid_calculate(pid_controller_t *pid, float target, float current, float dt)
+{
+    const float error = target - current;
+    const float output = pid_output(pid, error, current, dt);
+    if (fabsf(output) < pid->limit || output * error < 0)
+        pid->sum = constrain(pid->sum + pid->ki * dt * error, -pid->limit, pid->limit);
+    return output;
+}
+
+// a、b 为该轴正向加力的电机，c、d 为减力的电机。基于混控后、裁剪前的
+// 实际指令限制积分，包含其它轴、基准油门和解锁怠速。饱和时仍允许已有积分回零。
+static void rate_integrate(pid_controller_t *pid, float delta, float total,
+                           float a, float b, float c, float d)
+{
+    if (delta == 0)
+        return;
+
+    const bool positive = delta > 0;
+    const float high = positive ? (a > b ? a : b) : (c > d ? c : d);
+    const float low  = positive ? (c < d ? c : d) : (a < b ? a : b);
+    const float up = THROTTLE_MAX - high;
+    const float down = low - MOTOR_IDLE;
+    float room = up < down ? up : down;
+    if (room < 0)
+        room = 0;
+    // 多轴可能同时推高同一电机，按所需增量分配余量，防止重复占用。
+    else if (room < total && fabsf(delta) < total)
+        room *= fabsf(delta) / total;
+    const float unwind = positive ? -pid->sum : pid->sum;
+    if (room < unwind)
+        room = unwind;
+    const float max_i = (THROTTLE_MAX - MOTOR_IDLE) * 0.5f;
+    pid->sum = constrain(pid->sum + constrain(delta, -room, room), -max_i, max_i);
 }
 
 // PID重置
@@ -70,9 +102,9 @@ void flight_control_init(flight_control_t *fc)
     pid_init(&fc->pid_angle_yaw, 0.00f, 0.0f, 0.0f, MAX_ANGLE);
 
     // 角速度环
-    pid_init(&fc->pid_rate_roll, 0.0017f, 0.0f, 0.0f, rate_limit_max);
-    pid_init(&fc->pid_rate_pitch, 0.0017f, 0.0f, 0.0f, rate_limit_max);
-    pid_init(&fc->pid_rate_yaw, 0.0025f, 0.00000f, 0.0000000f, rate_limit_max);
+    pid_init(&fc->pid_rate_roll, 0.0017f, 0.0f, 0.0f, FC_RATE_OUTPUT_MAX);
+    pid_init(&fc->pid_rate_pitch, 0.0017f, 0.0f, 0.0f, FC_RATE_OUTPUT_MAX);
+    pid_init(&fc->pid_rate_yaw, 0.0025f, 0.0f, 0.0f, FC_RATE_OUTPUT_MAX);
 
     // 水平误差转为机体角度修正，增益和角度上限需在实际机型上验证。
     pid_init(&fc->pid_pos_n, 1.0f, 0, 0, 5.0f);
@@ -149,9 +181,15 @@ void flight_control_switches(flight_control_t *fc, bool valid, int16_t arm, int1
     }
     if (!fc->armed)
     {
-        // 高油门拨开关时消耗本次解锁请求，随后降低油门不能自行启动。
-        if (!fc->arm_permitted || !(fc->rc_throttle >= 0 && fc->rc_throttle <= 0.025f)
-            || mode > 500)
+        // 仅解锁沿要求摇杆回中和机身近水平。拒绝后须重新拨低再拨高。
+        const float center = FC_ARM_CENTER_MAX * 0.001f;
+        const float throttle_max = (1000 + FC_ARM_THROTTLE_MAX) / 2000.0f;
+        if (!fc->arm_permitted || mode > 500 ||
+            !(fc->rc_throttle >= 0 && fc->rc_throttle <= throttle_max &&
+              fabsf(fc->rc_roll) <= center && fabsf(fc->rc_pitch) <= center &&
+              fabsf(fc->rc_yaw) <= center &&
+              fabsf(fc->actual_roll) <= FC_ARM_ANGLE_MAX_DEG &&
+              fabsf(fc->actual_pitch) <= FC_ARM_ANGLE_MAX_DEG && isfinite(fc->actual_yaw)))
         {
             flight_control_inhibit(fc);
             return;
@@ -195,7 +233,8 @@ void flight_control_update(flight_control_t *fc)
         const float yaw = fc->heading_deg * 0.01745329252f;
         const float c = cosf(yaw), s = sinf(yaw);
         fc->roll_trim = e*c - n*s;
-        fc->pitch_trim = -(n*c + e*s);
+        // 正俯仰修正减前、加后，机头下压，向机头方向加速。
+        fc->pitch_trim = n*c + e*s;
         fc->altitude_compensation = pid_calculate(&fc->pid_alt, fc->desired_alt, fc->pos_alt, dt_pos);
     }
     // 根据模式处理
@@ -229,9 +268,12 @@ void flight_control_update(flight_control_t *fc)
     }
 
     // 角速度环PID（期望角速度 -> 电机混合）
-    float pid_roll  = pid_calculate(&fc->pid_rate_roll, fc->desired_rate_roll, fc->gyro_roll, dt);
-    float pid_pitch = pid_calculate(&fc->pid_rate_pitch, fc->desired_rate_pitch, fc->gyro_pitch, dt);
-    float pid_yaw   = pid_calculate(&fc->pid_rate_yaw, fc->desired_rate_yaw, fc->gyro_yaw, dt);
+    const float roll_error = fc->desired_rate_roll - fc->gyro_roll;
+    const float pitch_error = fc->desired_rate_pitch - fc->gyro_pitch;
+    const float yaw_error = fc->desired_rate_yaw - fc->gyro_yaw;
+    const float pid_roll  = pid_output(&fc->pid_rate_roll, roll_error, fc->gyro_roll, dt);
+    const float pid_pitch = pid_output(&fc->pid_rate_pitch, pitch_error, fc->gyro_pitch, dt);
+    const float pid_yaw   = pid_output(&fc->pid_rate_yaw, yaw_error, fc->gyro_yaw, dt);
 
     // 电机混合（X型布局）
     float throttle = constrain(fc->rc_throttle, THROTTLE_MIN, THROTTLE_MAX);
@@ -252,6 +294,18 @@ void flight_control_update(flight_control_t *fc)
     fc->motor[1] = throttle - pid_roll - pid_pitch + pid_yaw; // FR
     fc->motor[2] = throttle + pid_roll + pid_pitch + pid_yaw; // RL
     fc->motor[3] = throttle - pid_roll + pid_pitch - pid_yaw; // RR
+
+    const float dr = fc->pid_rate_roll.ki * dt * roll_error;
+    const float dp = fc->pid_rate_pitch.ki * dt * pitch_error;
+    const float dy = fc->pid_rate_yaw.ki * dt * yaw_error;
+    const float total = fabsf(dr) + fabsf(dp) + fabsf(dy);
+    if (total > 0)
+    {
+        const float *m = fc->motor;
+        rate_integrate(&fc->pid_rate_roll, dr, total, m[0], m[2], m[1], m[3]);
+        rate_integrate(&fc->pid_rate_pitch, dp, total, m[2], m[3], m[0], m[1]);
+        rate_integrate(&fc->pid_rate_yaw, dy, total, m[1], m[2], m[0], m[3]);
+    }
 
     for (int i = 0; i < 4; ++i)
     {
@@ -361,9 +415,9 @@ uint16_t flight_motor_command(float motor_value, bool armed)
 
     // 解锁状态
     // 5%油门怠速 = 0.05 * (2047-48) + 48 ≈ 148
-    if (motor_value < 0.05f)
+    if (motor_value < MOTOR_IDLE)
     {
-        motor_value = 0.05f;
+        motor_value = MOTOR_IDLE;
     }
 
     // DSHOT范围: 48 = min throttle, 2047 = max throttle

@@ -43,6 +43,14 @@ extern float       imu_Ki;
 
 // 初始化惯导系统
 bool IMU_init(void);
+typedef enum
+{
+    IMU_SAMPLE_ERROR = -1,
+    IMU_SAMPLE_NONE = 0,
+    IMU_SAMPLE_NEW = 1
+} imu_sample_result_t;
+// 仅 NEW 可调用 IMUupdate；NONE 不推进滤波、积分或有效时间戳。
+imu_sample_result_t IMU_Read_Sample(void);
 bool IMU_Prepare_Data(void);
 bool IMUupdate(FLOAT_XYZ *gyro, FLOAT_XYZ *acc, FLOAT_ANGLE *angle);
 

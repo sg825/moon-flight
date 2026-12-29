@@ -67,8 +67,8 @@ static void apply_rates(const char *name, const float *kp, const float *ki,
         if (kp) axes[i]->kp = kp[i];
         if (ki) axes[i]->ki = ki[i];
         if (kd) axes[i]->kd = kd[i];
-        if (limit) axes[i]->limit = *limit;
     }
+    // 只调整角速度指令范围 (deg/s)，不改变角速度环归一化输出限幅。
     if (limit) rate_limit_max = *limit;
     rt_exit_critical();
     rt_kprintf("Updated %s\n", name);

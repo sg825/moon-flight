@@ -4,6 +4,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// 与接收端共用，单位为通道缩放值 -1000..1000。
+#define FC_ARM_CENTER_MAX 50
+#define FC_ARM_THROTTLE_MAX (-950)
+#define FC_ARM_ANGLE_MAX_DEG 25.0f
+
+// 角速度环输出是归一化的电机修正量。摇杆满量程另用 rate_limit_max (deg/s)。
+#define FC_RATE_OUTPUT_MAX 1.0f
+
 // ==================== 飞行模式 ====================
 typedef enum
 {
@@ -19,9 +27,9 @@ typedef struct
     float kp;     // 比例增益
     float ki;     // 积分增益
     float kd;     // 微分增益
-    float sum;    // 积分累计
+    float sum;    // 已乘 Ki 的积分项，与输出同单位
     bool has_prev;
-    float prev;   // 上一次误差（用于微分）
+    float prev;   // 上一次测量值（用于微分）
     float output; // PID输出
     float limit;  // 输出限幅
 } pid_controller_t;

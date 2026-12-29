@@ -21,13 +21,16 @@ assert reset == (symbols["Reset_Handler"] | 1)
 assert 0x08000000 < reset < 0x08000000 + len(binary) <= 0x08100000
 assert not {"__fsym_fc_arm", "__fsym_fc_motor", "__fsym_sdcard_test_start"}.intersection(symbols)
 if args.sd_bench:
-    assert "__fsym_blackbox_test_start" in symbols
-    assert not {"flight_control_start", "dshot600_send_packet", "rx_init"}.intersection(symbols)
+    assert {"__fsym_blackbox_test_start", "__fsym_reboot", "__fsym_pin"}.issubset(symbols)
+    assert not {"flight_control_start", "dshot600_prepare", "dshot600_commit", "rx_init"}.intersection(symbols)
 else:
-    required = {"flight_control_start", "rx_init", "IMUupdate", "dshot600_send_packet",
+    required = {"flight_control_start", "rx_init", "IMUupdate", "dshot600_prepare", "dshot600_commit",
                 "__fsym_fc_status", "__fsym_fc_rates", "__rt_init_cortexm_cputime_init"}
     assert required.issubset(symbols), required.difference(symbols)
-    assert not {"__fsym_blackbox_test_start", "__fsym_fatfs_test"}.intersection(symbols)
+    assert not {"__fsym_blackbox_test_start", "__fsym_fatfs_test", "__fsym_reboot",
+                "__fsym_pin", "__fsym_imu_calibrate"}.intersection(symbols)
+    for ch in range(3, 7):
+        assert f" T DMA1_Channel{ch}_IRQHandler" not in nm
     # External IRQ 25 in the CMSIS header. Vector table also contains 16 core entries.
     vector, = struct.unpack_from("<I", binary, (16 + 25) * 4)
     assert vector == (symbols["TMR1_OVF_TMR10_IRQHandler"] | 1)

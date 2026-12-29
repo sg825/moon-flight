@@ -108,7 +108,7 @@ static uint8_t frame_crc(void)
     return (uint8_t)crc;
 }
 
-static void pack(int roll, int throttle, int arm, int mode)
+static void pack_axes(int roll, int pitch, int yaw, int throttle, int arm, int mode)
 {
     memset(frame, 0, sizeof(frame));
     frame[0] = 0xc8;
@@ -116,7 +116,8 @@ static void pack(int roll, int throttle, int arm, int mode)
     frame[2] = 0x16;
     for (int i = 0; i < 16; ++i)
     {
-        int value = i == 0 ? roll : i == 2 ? throttle : i == 4 ? arm : i == 6 ? mode : MID;
+        int value = i == 0 ? roll : i == 1 ? pitch : i == 2 ? throttle :
+                    i == 3 ? yaw : i == 4 ? arm : i == 6 ? mode : MID;
         for (int bit = 0; bit < 11; ++bit)
         {
             int pos = i * 11 + bit;
@@ -125,6 +126,11 @@ static void pack(int roll, int throttle, int arm, int mode)
         }
     }
     frame[25] = frame_crc();
+}
+
+static void pack(int roll, int throttle, int arm, int mode)
+{
+    pack_axes(roll, MID, MID, throttle, arm, mode);
 }
 
 static void safe_snapshot(void)
@@ -231,7 +237,8 @@ static void parse_checks(void)
     append(frame, 26);
     CHECK(poll_rx());
     valid_snapshot(1009);
-    now += 499;
+    for (int i = 0; i < 249; ++i) { now += 2; CHECK(!poll_rx()); }
+    ++now;
     CHECK(rx_get_snapshot(&rx));
     ++now;
     safe_snapshot();
@@ -241,7 +248,7 @@ static void parse_checks(void)
 /* Same input mapping and call order as control_step(), without board/sensor I/O. */
 static void update(void)
 {
-    bool valid = rx_get_snapshot(&rx);
+    bool valid = rx_get_control_snapshot(&rx, fc.armed);
     if (valid)
         flight_control_set_rc(&fc, rx.ch1_roll * 0.001f, rx.ch2_pitch * 0.001f,
                               rx.ch4_yaw * 0.001f, (rx.ch3_throttle + 1000) / 2000.0f);
@@ -360,6 +367,22 @@ static void delayed_poll_checks(void)
 {
     arm_low_throttle();
     input(MID, MID, HIGH, LOW);
+    now += 11;
+    CHECK(!poll_rx());
+    update();
+    CHECK(fc.armed);
+    pack(MID, LOW, LOW, LOW);
+    append(frame, 26);
+    now += 12;
+    CHECK(!poll_rx() && !queued);
+    update();
+    stopped();
+    CHECK(!fc.arm_permitted);
+    safe_snapshot();
+    input(MID, LOW, HIGH, LOW);
+    stopped();
+    arm_low_throttle();
+    input(MID, MID, HIGH, LOW);
     uint32_t last_good = now;
     ++now;
     pack(MID, HIGH, HIGH, LOW);
@@ -369,8 +392,9 @@ static void delayed_poll_checks(void)
     now = last_good + 499;
     CHECK(!poll_rx() && !queued);
     update();
-    CHECK(fc.armed && rx.last_update_time == last_good);
-    NEAR(fc.rc_throttle, 0.5f);
+    stopped();
+    CHECK(rx.last_update_time == last_good);
+    NEAR(fc.rc_throttle, 0.0f);
     ++now;
     update();
     stopped();
@@ -392,7 +416,100 @@ static void delayed_poll_checks(void)
     update();
     CHECK(!fc.arm_permitted);
     arm_low_throttle();
-    puts("PASS delayed RX at 499ms cannot extend freshness, partial frame discarded, re-arm confirmed");
+    puts("PASS 11/12ms FIFO cutoff, immediate lockout, stale partial discard, re-arm confirmed");
+}
+
+static void event_checks(void)
+{
+    uint8_t pair[52], pad[103] = {0};
+    /* No control read between the two frames. Split at every byte across polls,
+     * then force an internal 128-byte read boundary just before the first CRC. */
+    for (int kind = 0; kind < 7; ++kind)
+    for (int cut = 0; cut <= 53; ++cut)
+    {
+        if (kind < 2)
+            arm_low_throttle();
+        else
+            input(MID, LOW, LOW, LOW);
+        pack_axes(kind == 4 ? HIGH : MID, kind == 5 ? LOW : MID, kind == 6 ? HIGH : MID,
+                  kind == 2 ? MID : LOW, kind == 0 ? LOW : kind == 1 ? MID : HIGH,
+                  kind == 3 ? HIGH : LOW);
+        memcpy(pair, frame, 26);
+        pack(MID, kind < 2 ? HIGH : LOW, HIGH, LOW);
+        memcpy(pair + 26, frame, 26);
+        if (cut <= 52)
+        {
+            ++now;
+            append(pair, cut);
+            poll_rx();
+            CHECK(rx_get_snapshot(&rx)); /* telemetry must never acknowledge events */
+            append(pair + cut, 52 - cut);
+        }
+        else
+        {
+            append(pad, sizeof(pad));
+            append(pair, sizeof(pair));
+        }
+        ++now;
+        poll_rx();
+        CHECK(!queued && rx_get_snapshot(&rx) && rx.ch5_arm == 1000);
+        update();
+        stopped();
+        CHECK(!fc.arm_permitted);
+        input(MID, LOW, HIGH, LOW);
+        stopped();
+    }
+    arm_low_throttle();
+    /* The link failed and recovered before the next control read. */
+    now += 12;
+    CHECK(!poll_rx());
+    input(MID, LOW, HIGH, LOW);
+    stopped();
+    /* A reconnect exactly at expiration must consume an earlier low switch. */
+    input(MID, LOW, LOW, LOW);
+    for (int i = 0; i < 249; ++i) { now += 2; CHECK(!poll_rx()); }
+    input(MID, LOW, HIGH, LOW);
+    stopped();
+    CHECK(!fc.arm_permitted);
+    arm_low_throttle();
+    puts("PASS 378 split/burst cases, latched stop, unsafe arm, telemetry isolation, 500ms reconnect");
+}
+
+static void threshold_checks(void)
+{
+    input(MID, LOW, LOW, LOW);
+    input(1032, 212, HIGH, 1401);
+    CHECK(fc.armed && rx.ch1_roll == 50 && rx.ch3_throttle == -951 && rx.ch7_mode == 500);
+    input(MID, LOW, LOW, LOW);
+    input(1033, 212, HIGH, 1401);
+    stopped();
+    CHECK(!fc.arm_permitted);
+    input(MID, LOW, LOW, LOW);
+    input(950, 213, HIGH, 1401);
+    stopped();
+    input(MID, LOW, LOW, LOW);
+    input(950, 212, HIGH, 1402);
+    stopped();
+    input(MID, LOW, LOW, LOW);
+    input(950, 212, HIGH, 1401);
+    CHECK(fc.armed && rx.ch1_roll == -50);
+    now += 12;
+    update(); /* control can reject a stalled receiver even before it drains */
+    stopped();
+    CHECK(!poll_rx());
+    pack(MID, LOW, LOW, LOW);
+    append(frame, sizeof(frame));
+    fail_read = true;
+    CHECK(!poll_rx() && queued == sizeof(frame));
+    fail_read = false;
+    CHECK(!poll_rx() && !queued);
+    update();
+    stopped();
+    CHECK(!fc.arm_permitted);
+    input(MID, LOW, HIGH, LOW);
+    stopped();
+    arm_low_throttle();
+    puts("PASS exact scaled stick/mode limits, adjacent throttle levels, stalled reader and error drain");
 }
 
 static void hold_checks(void)
@@ -425,7 +542,8 @@ static void hold_checks(void)
     NEAR(fc.desired_pos_e, 20.0f);
     NEAR(fc.desired_alt, 3.0f);
     NEAR(fc.roll_trim, 1.0f);
-    NEAR(fc.pitch_trim, -1.0f);
+    NEAR(fc.pitch_trim, 1.0f);
+    CHECK(fc.motor[0] < fc.motor[2] && fc.motor[1] < fc.motor[3]);
     NEAR(fc.altitude_compensation, 0.1f);
     CHECK(fc.motor[0] > 0.5f);
     flight_control_set_position(&fc, 9, 19, 3.1f);
@@ -433,7 +551,8 @@ static void hold_checks(void)
     for (int i = 0; i < 16; ++i)
         update();
     NEAR(fc.roll_trim, -1.0f);
-    NEAR(fc.pitch_trim, -1.0f);
+    NEAR(fc.pitch_trim, 1.0f);
+    CHECK(fc.motor[0] < fc.motor[2] && fc.motor[1] < fc.motor[3]);
     NEAR(fc.altitude_compensation, -0.1f);
     CHECK(fc.motor[0] < 0.5f);
     puts("PASS HOLD gating, target latch, heading rotation and altitude correction signs");
@@ -479,6 +598,8 @@ int main(void)
     safe_snapshot();
     link_checks();
     delayed_poll_checks();
+    event_checks();
+    threshold_checks();
     mixer_checks();
     hold_checks();
     parse_checks();

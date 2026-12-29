@@ -13,6 +13,7 @@
 #include <rtthread.h>
 
 #define CONTROL_TIMER_HZ 8000U
+#define IMU_EMPTY_LIMIT 8U  // 约 1 ms，允许传感器与 TMR1 之间的相位漂移
 
 position_ekf_t g_position_ekf;
 static rt_sem_t control_sem;
@@ -20,6 +21,7 @@ static volatile bool pending;
 static volatile uint32_t pending_cycles;
 static volatile uint32_t missed, max_cycles, bad_samples, timeouts, late_wakes;
 static volatile uint32_t wake_max, jitter_max, response_max, over_budget;
+static volatile uint32_t empty_samples, empty_faults, stale_controls, dshot_errors;
 static volatile bool imu_valid;
 static volatile rt_tick_t imu_sample_tick;
 static volatile uint32_t imu_sample_missed;
@@ -58,16 +60,33 @@ void flight_timer_tick(uint32_t irq_cycles)
     }
 }
 
-static void send_motors(const flight_control_t *fc)
+static void stop_motors(flight_control_t *fc)
 {
-    for (int i = 0; i < 4; ++i)
-        dshot600_send_packet((dshot_channel_e)i, flight_motor_command(fc->motor[3-i], fc->armed));
+    const uint16_t stop[DSHOT_CHANNEL_MAX] = {0};
+    flight_control_inhibit(fc);
+    if (!dshot600_prepare(stop))
+    {
+        // The driver has disabled the failed DMA batch and cleared its outputs.
+        ++dshot_errors;
+        if (!dshot600_prepare(stop))
+            return;
+    }
+    rt_base_t level = rt_hw_interrupt_disable();
+    dshot600_commit();
+    rt_hw_interrupt_enable(level);
 }
 
-static void control_step(flight_control_t *fc)
+/* Do not publish a normal command if a new overrun was detected during SPI,
+ * fusion, control or DMA staging. Sending stop always takes precedence. */
+static bool expired(uint32_t lost, uint32_t irq_cycles, uint32_t period)
+{
+    return missed != lost || (uint32_t)(DWT->CYCCNT - irq_cycles) >= 2U * period;
+}
+
+static bool control_step(flight_control_t *fc, uint32_t lost, uint32_t irq_cycles, uint32_t period)
 {
     elrsDev_t rx;
-    const bool valid = rx_get_snapshot(&rx);
+    const bool valid = rx_get_control_snapshot(&rx, fc->armed);
     if (valid)
     {
         flight_control_set_rc(fc, rx.ch1_roll * 0.001f, rx.ch2_pitch * 0.001f,
@@ -79,13 +98,28 @@ static void control_step(flight_control_t *fc)
     fc->heading_valid = flight_heading_deg(&fc->heading_deg);
     flight_control_switches(fc, valid, valid ? rx.ch5_arm : 0, valid ? rx.ch7_mode : 0);
     flight_control_update(fc);
-    send_motors(fc);
+    uint16_t values[DSHOT_CHANNEL_MAX];
+    for (unsigned i = 0; i < DSHOT_CHANNEL_MAX; ++i)
+        values[i] = flight_motor_command(fc->motor[DSHOT_CHANNEL_MAX-1-i], fc->armed);
+    if (!dshot600_prepare(values))
+    {
+        ++dshot_errors;
+        return false;
+    }
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool ok = !expired(lost, irq_cycles, period);
+    if (ok)
+        dshot600_commit();
+    rt_hw_interrupt_enable(level);
+    if (!ok)
+        ++stale_controls;
+    return ok;
 }
 
 static void flight_control_thread_entry(void *parameter)
 {
     flight_control_t *fc = parameter;
-    unsigned phase = 0;
+    unsigned phase = 0, empty_run = 0;
     uint32_t previous_missed = 0, last_start = 0;
     bool have_start = false;
     const uint32_t period = SystemCoreClock / CONTROL_TIMER_HZ;
@@ -98,9 +132,8 @@ static void flight_control_thread_entry(void *parameter)
             imu_valid = false;
             ++timeouts;
             have_start = false;
-            flight_control_inhibit(fc);
-            send_motors(fc);
-            phase = 0;
+            stop_motors(fc);
+            phase = empty_run = 0;
             continue;
         }
         // 单核上成对取出时间戳和漏拍数，再允许 ISR 发布下一拍。
@@ -127,25 +160,33 @@ static void flight_control_thread_entry(void *parameter)
             ++late_wakes;
         have_start = true;
         last_start = start;
-        // 采集和融合可能改写全局数据。仅在两步均成功后才重新发布。
-        imu_valid = false;
         const rt_tick_t sample_tick = rt_tick_get();
-        bool ok = !late && lost == previous_missed && IMU_Prepare_Data();
+        imu_sample_result_t sample = !late && lost == previous_missed ?
+                                     IMU_Read_Sample() : IMU_SAMPLE_ERROR;
         previous_missed = lost;
-        if (ok)
+        bool ok = sample == IMU_SAMPLE_NEW;
+        if (sample == IMU_SAMPLE_NONE)
         {
+            // A poll without DRDY is not a new measurement. Never integrate it,
+            // refresh its timestamp or advance the control divider.
+            ++empty_samples;
+            ok = ++empty_run < IMU_EMPTY_LIMIT;
+            if (!ok)
+                ++empty_faults;
+        }
+        else if (ok)
+        {
+            empty_run = 0;
             if (fabsf(Gyr_filt.Z) < 0.004f)
                 Gyr_filt.Z = 0;
             ok = IMUupdate(&Gyr_filt, &Acc_filt, &Att_Angle);
         }
-        if (!ok)
+        if (ok && expired(lost, irq_cycles, period))
         {
-            ++bad_samples;
-            flight_control_inhibit(fc);
-            send_motors(fc);
-            phase = 0;
+            ++stale_controls;
+            ok = false;
         }
-        else
+        if (ok && sample == IMU_SAMPLE_NEW)
         {
             imu_sample_tick = sample_tick;
             imu_sample_missed = lost;
@@ -153,8 +194,15 @@ static void flight_control_thread_entry(void *parameter)
             if (++phase == 2)
             {
                 phase = 0;
-                control_step(fc);
+                ok = control_step(fc, lost, irq_cycles, period);
             }
+        }
+        if (!ok)
+        {
+            imu_valid = false;
+            ++bad_samples;
+            stop_motors(fc);
+            phase = empty_run = 0;
         }
         // 无符号减法允许 CYCCNT 回绕。超预算按 ISR 入口至本拍处理结束统计。
         const uint32_t end = DWT->CYCCNT;
@@ -197,6 +245,8 @@ static void fc_status(void)
     const unsigned runtime = max_cycles, dropped = missed, rejected = bad_samples;
     const unsigned expired = timeouts, late = late_wakes;
     const unsigned wake = wake_max, jitter = jitter_max, response = response_max, over = over_budget;
+    const unsigned empty = empty_samples, unavailable = empty_faults;
+    const unsigned aborted = stale_controls, dma_faults = dshot_errors;
     rt_hw_interrupt_enable(level);
     rt_kprintf("armed=%d mode=%d nav=%d heading=%d hold_blocked=%d\n",
                armed, mode, nav, heading, blocked);
@@ -208,6 +258,8 @@ static void fc_status(void)
                over, (unsigned)fc_schedule_rx_missed(), (unsigned)fc_schedule_nav_missed());
     rt_kprintf("telemetry_missed=%u telemetry_errors=%u\n",
                (unsigned)fc_schedule_telemetry_missed(), (unsigned)fc_telemetry_errors());
+    rt_kprintf("imu_empty=%u imu_stale=%u stale_output=%u dshot_errors=%u\n",
+               empty, unavailable, aborted, dma_faults);
 #ifdef MOON_IO_ERROR_COUNTERS
     extern volatile rt_uint32_t moon_serial_overflow_count, moon_spi_error_count;
     rt_kprintf("uart_overflows=%u spi_errors=%u\n",
