@@ -61,12 +61,12 @@
 
 /* end of rt_strnlen options */
 /* end of klibc options */
-#define RT_NAME_MAX 12
-#define RT_CPUS_NR 1
+#define RT_NAME_MAX   12
+#define RT_CPUS_NR    1
 #define RT_ALIGN_SIZE 8
 #define RT_THREAD_PRIORITY_32
 #define RT_THREAD_PRIORITY_MAX 32
-#define RT_TICK_PER_SECOND 1000
+#define RT_TICK_PER_SECOND     1000
 #define RT_USING_OVERFLOW_CHECK
 #define RT_USING_HOOK
 #define RT_HOOK_USING_FUNC_PTR
@@ -74,7 +74,7 @@
 #define RT_IDLE_HOOK_LIST_SIZE 4
 #define IDLE_THREAD_STACK_SIZE 256
 #define RT_USING_TIMER_SOFT
-#define RT_TIMER_THREAD_PRIO 4
+#define RT_TIMER_THREAD_PRIO       4
 #define RT_TIMER_THREAD_STACK_SIZE 512
 
 /* kservice options */
@@ -105,9 +105,9 @@
 /* end of Memory Management */
 #define RT_USING_DEVICE
 #define RT_USING_CONSOLE
-#define RT_CONSOLEBUF_SIZE 128
-#define RT_CONSOLE_DEVICE_NAME "uart1"
-#define RT_VER_NUM 0x50201
+#define RT_CONSOLEBUF_SIZE        128
+#define RT_CONSOLE_DEVICE_NAME    "uart3"
+#define RT_VER_NUM                0x50201
 #define RT_BACKTRACE_LEVEL_MAX_NR 32
 /* end of RT-Thread Kernel */
 #define RT_USING_HW_ATOMIC
@@ -121,12 +121,12 @@
 #define RT_USING_COMPONENTS_INIT
 #define RT_USING_USER_MAIN
 #define RT_MAIN_THREAD_STACK_SIZE 2048
-#define RT_MAIN_THREAD_PRIORITY 10
+#define RT_MAIN_THREAD_PRIORITY   20
 #define RT_USING_MSH
 #define RT_USING_FINSH
 #define FINSH_USING_MSH
-#define FINSH_THREAD_NAME "tshell"
-#define FINSH_THREAD_PRIORITY 20
+#define FINSH_THREAD_NAME       "tshell"
+#define FINSH_THREAD_PRIORITY   20
 #define FINSH_THREAD_STACK_SIZE 4096
 #define FINSH_USING_HISTORY
 #define FINSH_HISTORY_LINES 5
@@ -147,7 +147,12 @@
 #define RT_UNAMED_PIPE_NUMBER 64
 #define RT_USING_SERIAL
 #define RT_USING_SERIAL_V1
-#define RT_SERIAL_RB_BUFSZ 64
+#define RT_SERIAL_USING_DMA
+#define RT_SERIAL_RB_BUFSZ 128
+#define RT_USING_CPUTIME
+#define RT_USING_CPUTIME_CORTEXM
+#define CPUTIME_TIMER_FREQ 0
+#define RT_USING_SPI
 #define RT_USING_PIN
 /* end of Device Drivers */
 
@@ -159,16 +164,14 @@
 
 #define RT_LIBC_USING_LIGHT_TZ_DST
 #define RT_LIBC_TZ_DEFAULT_HOUR 8
-#define RT_LIBC_TZ_DEFAULT_MIN 0
-#define RT_LIBC_TZ_DEFAULT_SEC 0
+#define RT_LIBC_TZ_DEFAULT_MIN  0
+#define RT_LIBC_TZ_DEFAULT_SEC  0
 /* end of Timezone and Daylight Saving Time */
 /* end of ISO-ANSI C layer */
 
 /* POSIX (Portable Operating System Interface) layer */
 
-
 /* Interprocess Communication (IPC) */
-
 
 /* Socket is in the 'Network' category */
 
@@ -197,7 +200,6 @@
 /* RT-Thread online packages */
 
 /* IoT - internet of things */
-
 
 /* Wi-Fi */
 
@@ -255,6 +257,10 @@
 
 /* tools packages */
 
+#define PKG_USING_RT_TUNNEL
+#define TUNNEL_NUM         1
+#define TUNNEL_BUFFER_SIZE 8192
+#define PKG_USING_RT_TUNNEL_V100
 /* end of tools packages */
 
 /* system packages */
@@ -274,6 +280,9 @@
 /* Micrium: Micrium software products porting for RT-Thread */
 
 /* end of Micrium: Micrium software products porting for RT-Thread */
+#define PKG_USING_RTI
+#define PKG_USING_RTI_V200
+#define BOARD_SYSTICK_FREQ_IN_HZ 288000000
 /* end of system packages */
 
 /* peripheral libraries and drivers */
@@ -291,6 +300,34 @@
 /* Kendryte SDK */
 
 /* end of Kendryte SDK */
+
+/* WCH HAL & SDK Drivers */
+
+/* end of WCH HAL & SDK Drivers */
+
+/* AT32 HAL & SDK Drivers */
+
+/* end of AT32 HAL & SDK Drivers */
+
+/* HC32 DDL Drivers */
+
+/* end of HC32 DDL Drivers */
+
+/* NXP HAL & SDK Drivers */
+
+/* end of NXP HAL & SDK Drivers */
+
+/* NUVOTON Drivers */
+
+/* end of NUVOTON Drivers */
+
+/* GD32 Drivers */
+
+/* end of GD32 Drivers */
+
+/* HPMicro SDK */
+
+/* end of HPMicro SDK */
 /* end of HAL & SDK Drivers */
 
 /* sensors drivers */
@@ -326,7 +363,6 @@
 /* end of miscellaneous packages */
 
 /* Arduino libraries */
-
 
 /* Projects and Demos */
 
@@ -375,7 +411,17 @@
 
 /* Hardware Drivers Config */
 
-#define SOC_AT32F435ZMT7
+#define SOC_AT32F435RGT7
+
+/* Report RX buffer saturation and SPI failures via fc_status, never polled
+ * UART output while interrupts are disabled or the SPI bus is locked. */
+#define MOON_IO_ERROR_COUNTERS
+
+/* A live control loop owns the motor and sensor pins. Keep unrestricted
+ * GPIO and system reset commands in the standalone SD bench build only. */
+#ifndef MOON_SD_BENCH
+#define MOON_FLIGHT_CONSOLE
+#endif
 
 /* Onboard Peripheral Drivers */
 
@@ -387,6 +433,16 @@
 #define BSP_USING_GPIO
 #define BSP_USING_UART
 #define BSP_USING_UART1
+#define BSP_UART1_RX_USING_DMA
+#ifndef MOON_SD_BENCH
+#define BSP_USING_UART2
+#endif
+#define BSP_USING_UART3
+#define BSP_USING_SPI
+#define BSP_USING_SPI1
+#define BSP_SPI1_TX_USING_DMA
+#define BSP_SPI1_RX_USING_DMA
+#define BSP_USING_SPI2
 /* end of On-chip Peripheral Drivers */
 /* end of Hardware Drivers Config */
 

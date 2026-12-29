@@ -395,8 +395,16 @@ rt_inline int _serial_int_tx(struct rt_serial_device *serial, const rt_uint8_t *
     return size - length;
 }
 
+#ifdef MOON_IO_ERROR_COUNTERS
+volatile rt_uint32_t moon_serial_overflow_count;
+#endif
+
 static void _serial_check_buffer_size(void)
 {
+#ifdef MOON_IO_ERROR_COUNTERS
+    /* Both RX paths already hold the IRQ-safe FIFO lock on this single-core BSP. */
+    ++moon_serial_overflow_count;
+#else
     static rt_bool_t already_output = RT_FALSE;
 
     if (already_output == RT_FALSE)
@@ -407,6 +415,7 @@ static void _serial_check_buffer_size(void)
 #endif
         already_output = RT_TRUE;
     }
+#endif
 }
 
 #if defined(RT_USING_POSIX_STDIO) || defined(RT_SERIAL_USING_DMA)
