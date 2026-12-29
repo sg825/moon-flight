@@ -1,6 +1,7 @@
 #ifndef _SPI_DEV_H_
 #define _SPI_DEV_H_
 
+#include <stdbool.h>
 #include <rtdevice.h>
 #include <rtthread.h>
 /************************ SPI底层操作 ************************/
@@ -9,7 +10,7 @@
  * @param reg: 寄存器地址
  * @param data: 写入数据
  */
-void spi_write_reg(struct rt_spi_device *spi_dev, uint8_t reg, uint8_t data);
+bool spi_write_reg(struct rt_spi_device *spi_dev, uint8_t reg, uint8_t data);
 
 /**
  * @brief SPI读寄存器
@@ -24,6 +25,6 @@ uint8_t spi_read_reg(struct rt_spi_device *spi_dev, uint8_t reg);
  * @param buf: 数据缓冲区
  * @param len: 读取长度
  */
-void spi_read_regs(struct rt_spi_device *spi_dev, uint8_t reg, uint8_t *buf, uint8_t len);
+bool spi_read_regs(struct rt_spi_device *spi_dev, uint8_t reg, uint8_t *buf, uint8_t len);
 
 #endif

@@ -75,6 +75,7 @@ void bb_storage_register(bbStorageOps_t *ops)
  */
 void bb_init(void)
 {
+    if (g_bb_storage.logging) return;
     bb_logging       = 0;
     bb_iteration     = 0;
     bb_p_frame_index = 0;
@@ -91,27 +92,16 @@ void bb_init(void)
     // 注册FatFS存储设备
     bb_storage_register((bbStorageOps_t *)bb_fatfs_get_ops());
 
-    // 初始化存储设备
-    if (g_bb_storage.ops && g_bb_storage.ops->init)
-    {
-        g_bb_storage.ops->init();
-    }
-    g_bb_storage.initialized = true;
+    g_bb_storage.initialized = g_bb_storage.ops && g_bb_storage.ops->init &&
+                               g_bb_storage.ops->init();
 }
 
-/**
- * @brief 打开日志
- */
 void bb_open(void)
 {
-    if (bb_logging)
+    if (bb_logging || !g_bb_storage.initialized || !g_bb_storage.ops ||
+        !g_bb_storage.ops->open || !g_bb_storage.ops->open())
         return;
-
-    // 打开存储设备
-    if (g_bb_storage.ops && g_bb_storage.ops->open)
-    {
-        g_bb_storage.ops->open();
-    }
+    bb_logging = 1;
 
     // 写入头信息
     bb_write_string("H Product:Blackbox flight data recorder\n");
@@ -133,7 +123,6 @@ void bb_open(void)
     // 清空历史
     memset(&bb_history, 0, sizeof(bb_history));
 
-    bb_logging = 1;
 }
 
 /**
@@ -141,7 +130,7 @@ void bb_open(void)
  */
 void bb_close(void)
 {
-    if (!bb_logging)
+    if (!g_bb_storage.logging)
         return;
 
     // 写入日志结束事件
@@ -456,12 +445,12 @@ static void bb_write_slow_frame(void)
  */
 void bb_write(uint8_t value)
 {
-    if (!g_bb_storage.logging)
+    if (!bb_logging || !g_bb_storage.logging)
         return;
     uint8_t byte = value;
     if (g_bb_storage.ops && g_bb_storage.ops->write)
     {
-        g_bb_storage.ops->write(&byte, 1);
+        if (!g_bb_storage.ops->write(&byte, 1)) bb_logging = 0;
     }
 }
 
@@ -470,11 +459,11 @@ void bb_write(uint8_t value)
  */
 void bb_write_string(const char *s)
 {
-    if (!g_bb_storage.logging || !s)
+    if (!bb_logging || !g_bb_storage.logging || !s)
         return;
     if (g_bb_storage.ops && g_bb_storage.ops->write)
     {
-        g_bb_storage.ops->write((const uint8_t *)s, strlen(s));
+        if (!g_bb_storage.ops->write((const uint8_t *)s, strlen(s))) bb_logging = 0;
     }
 }
 
@@ -485,7 +474,7 @@ void bb_flush(void)
 {
     if (g_bb_storage.ops && g_bb_storage.ops->flush)
     {
-        g_bb_storage.ops->flush();
+        if (!g_bb_storage.ops->flush()) bb_logging = 0;
     }
 }
 

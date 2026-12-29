@@ -1,9 +1,11 @@
+#ifdef MOON_SD_BENCH
 /**
  * @file blackbox_test.c
  * @brief Blackbox SD卡存储测试程序
  *        模拟飞行数据写入SD卡
  */
 #include "blackbox.h"
+#include <math.h>
 #include "blackbox_sdio.h"
 #include "blackbox_encode.h"
 #include <rtdbg.h>
@@ -261,3 +263,4 @@ MSH_CMD_EXPORT(blackbox_test_start, "Start blackbox SD card test");
 
 // 自动启动测试（取消注释以自动运行）
 // INIT_APP_EXPORT(blackbox_test_start);
+#endif

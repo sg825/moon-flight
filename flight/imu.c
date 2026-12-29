@@ -1,312 +1,199 @@
 #include "imu.h"
-#include "ano_data.h"
 #include "icm42688.h"
 #include <math.h>
-#include <rtthread.h>
-#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#ifdef MOON_ENABLE_BENCH_COMMANDS
+#include "flight_control.h"
+#endif
 
-// ==================== 算法参数 ====================
-#define halfT    0.0000625f // 采样周期的一半 (对应8kHz)
-#define RadtoDeg 57.3f      // 弧度转角度系数
+#define HALF_DT 0.0000625f  // 8 kHz
+#define RAD_TO_DEG 57.2957795f
+#define PT1_ALPHA 0.0596f   // 保留现有陀螺仪滤波系数
 
-// ==================== PT1一阶低通滤波 ====================
-// 截止频率100Hz，采样率8kHz
-// alpha = 1 / (1 + tau*fs), tau = 1/(2*PI*100) ≈ 0.00159
-// alpha = 1 / (1 + 0.00159*8000) ≈ 0.0596
-#define PT1_CUTOFF 100.0f
-#define PT1_ALPHA  0.0596f
+FLOAT_ANGLE Att_Angle;
+FLOAT_XYZ Acc_filt, Gyr_filt;
+float imu_Kp = 0.5f; // 原动态比例增益的起点
+float imu_Ki = 0.0001f;
+static float q0, q1, q2, q3, exInt, eyInt, ezInt;
+static FLOAT_XYZ gyro_state;
+static bool ready;
+#if IMU_USE_INIT_BIAS
+static bool init_bias_recorded;
+static FLOAT_XYZ init_bias;
+#endif
 
-typedef struct
+static float pt1_filter(float *state, float input)
 {
-    float out;
-} pt1_filter_t;
-
-static pt1_filter_t gyro_pt1_x = {0};
-static pt1_filter_t gyro_pt1_y = {0};
-static pt1_filter_t gyro_pt1_z = {0};
-
-static float pt1_filter(pt1_filter_t *f, float in)
-{
-    f->out = PT1_ALPHA * in + (1.0f - PT1_ALPHA) * f->out;
-    return f->out;
+    *state += PT1_ALPHA * (input - *state);
+    return *state;
 }
 
-// ==================== 全局变量 ====================
-rt_sem_t    imu_sem = RT_NULL;               // IMU信号量（定时器中断→IMU线程）
-float       imu_Kp  = 2.0f;                  // 比例增益 0.5 - 2.0 (动态调整)
-float       imu_Ki  = 0.0001f;               // 积分增益 0.0001
-float       q0 = 1, q1 = 0, q2 = 0, q3 = 0;  // 四元数元素
-float       exInt = 0, eyInt = 0, ezInt = 0; // 积分误差
-rt_thread_t imu_thread = RT_NULL;
-
-// 初始偏置变量（首次IMU数据有效时自动记录）
-static bool  init_bias_recorded = false;
-static float init_acc_bias[3]   = {0};
-
-// 加速度计零偏（用于手动校准）
-float acc_offset[3] = {0, 0, 0};
-
-FLOAT_ANGLE Att_Angle = {0};                // 姿态角输出
-FLOAT_XYZ   Acc_filt = {0}, Gyr_filt = {0}; // 滤波后的传感器数据
-
-char float_str[64] = {0};
-
-extern rt_sem_t control_sem; // 控制信号量（IMU线程→控制线程）
-
-// ==================== 快速平方根倒数（卡马克算法） ====================
-static float invSqrt(float x)
+bool IMU_init(void)
 {
-    // Carmack快速平方根倒数
-    float halfx = 0.5f * x;
-    union
+    ready = false;
+    if (!accgyro_init(&g_icm_accgyro))
     {
-        float    f;
-        uint32_t i;
-    } val;
-    val.f = x;
-    val.i = 0x5f375a86 - (val.i >> 1);
-    val.f = val.f * (1.5f - halfx * val.f * val.f);
-    return val.f;
+        rt_kprintf("IMU initialization or stationary calibration failed\n");
+        return false;
+    }
+    q0 = 1.0f;
+    q1 = q2 = q3 = exInt = eyInt = ezInt = 0.0f;
+    gyro_state = Gyr_filt = Acc_filt = (FLOAT_XYZ){0};
+    Att_Angle = (FLOAT_ANGLE){0};
+#if IMU_USE_INIT_BIAS
+    init_bias_recorded = false;
+#endif
+    ready = true;
+    return true;
 }
 
-// ==================== 动态Kp计算 ====================
-static float base_Kp = 0.5f; // 基础增益
+bool IMU_Prepare_Data(void)
+{
+    accgyroDev_t *dev = &g_icm_accgyro;
+    if (!ready || !icm42688_read_sample(dev))
+        return false;
+
+    // 先在 int 宽度上去零偏，避免 int16_t 在量程边缘反向回绕。
+    const float scale = dev->gyroScale / RAD_TO_DEG;
+    Gyr_filt.X = pt1_filter(&gyro_state.X, (dev->gyroData[0] - dev->gyroData_offset[0]) * scale);
+    Gyr_filt.Y = pt1_filter(&gyro_state.Y, (dev->gyroData[1] - dev->gyroData_offset[1]) * scale);
+    Gyr_filt.Z = pt1_filter(&gyro_state.Z, (dev->gyroData[2] - dev->gyroData_offset[2]) * scale);
+    Acc_filt.X = (dev->accData[0] - dev->accData_offset[0]) * dev->accScale;
+    Acc_filt.Y = (dev->accData[1] - dev->accData_offset[1]) * dev->accScale;
+    Acc_filt.Z = (dev->accData[2] - dev->accData_offset[2]) * dev->accScale;
+#if IMU_USE_INIT_BIAS
+    if (!init_bias_recorded)
+    {
+        init_bias.X = Acc_filt.X - IMU_ACC_INIT_BIAS_X;
+        init_bias.Y = Acc_filt.Y - IMU_ACC_INIT_BIAS_Y;
+        init_bias.Z = Acc_filt.Z - IMU_ACC_INIT_BIAS_Z;
+        init_bias_recorded = true;
+    }
+    Acc_filt.X -= init_bias.X;
+    Acc_filt.Y -= init_bias.Y;
+    Acc_filt.Z -= init_bias.Z;
+#endif
+    return true;
+}
 
 static float IMU_CalcDynamicKp(float gx, float gy, float gz)
 {
-    // 计算角速度模值
-    float gyro_mag = sqrtf(gx * gx + gy * gy + gz * gz);
-
-    // 根据角速度动态调整Kp：0.5 ~ 2.0
-    float dynamic_Kp = base_Kp + (gyro_mag * 0.1f);
-    if (dynamic_Kp > 2.0f)
-        dynamic_Kp = 2.0f;
-
-    return dynamic_Kp;
+    float kp = imu_Kp + 0.1f * sqrtf(gx * gx + gy * gy + gz * gz);
+    return kp > 2.0f ? 2.0f : kp;
 }
 
-// ==================== 数据准备函数 ====================
-void IMU_Prepare_Data(void)
+bool IMUupdate(FLOAT_XYZ *gyro, FLOAT_XYZ *acc, FLOAT_ANGLE *angle)
 {
-    // 读取传感器数据
-    g_icm_accgyro.readGyro(&g_icm_accgyro);
-    g_icm_accgyro.readAcc(&g_icm_accgyro);
+    if (!ready || !gyro || !acc || !angle)
+        return false;
 
-    // 减去零偏（陀螺仪）
-    g_icm_accgyro.gyroData[0] -= g_icm_accgyro.gyroData_offset[0];
-    g_icm_accgyro.gyroData[1] -= g_icm_accgyro.gyroData_offset[1];
-    g_icm_accgyro.gyroData[2] -= g_icm_accgyro.gyroData_offset[2];
+    float ax = acc->X, ay = acc->Y, az = acc->Z;
+    float gx = gyro->X, gy = gyro->Y, gz = gyro->Z;
+    float a2 = ax * ax + ay * ay + az * az;
+    if (!isfinite(a2) || !isfinite(gx) || !isfinite(gy) || !isfinite(gz))
+        return false;
 
-    // 减去加速度计零偏
-    g_icm_accgyro.accData[0] -= (g_icm_accgyro.accData_offset[0] + (int16_t)(acc_offset[0] / g_icm_accgyro.accScale));
-    g_icm_accgyro.accData[1] -= (g_icm_accgyro.accData_offset[1] + (int16_t)(acc_offset[1] / g_icm_accgyro.accScale));
-    g_icm_accgyro.accData[2] -= (g_icm_accgyro.accData_offset[2] + (int16_t)(acc_offset[2] / g_icm_accgyro.accScale));
-
-    Gyr_filt.X = (float)(g_icm_accgyro.gyroData[0] * g_icm_accgyro.gyroScale * M_PI / 180.0f);
-    Gyr_filt.Y = (float)(g_icm_accgyro.gyroData[1] * g_icm_accgyro.gyroScale * M_PI / 180.0f);
-    Gyr_filt.Z = (float)(g_icm_accgyro.gyroData[2] * g_icm_accgyro.gyroScale * M_PI / 180.0f);
-
-    // PT1一阶低通滤波（滤除高频震动）
-    Gyr_filt.X = pt1_filter(&gyro_pt1_x, Gyr_filt.X);
-    Gyr_filt.Y = pt1_filter(&gyro_pt1_y, Gyr_filt.Y);
-    Gyr_filt.Z = pt1_filter(&gyro_pt1_z, Gyr_filt.Z);
-
-    // // 陀螺仪数据处理：LSB → 弧度/秒
-    // float gx = (float)(g_icm_accgyro.gyroData[0] * g_icm_accgyro.gyroScale * M_PI / 180.0f);
-    // float gy = (float)(g_icm_accgyro.gyroData[1] * g_icm_accgyro.gyroScale * M_PI / 180.0f);
-    // float gz = (float)(g_icm_accgyro.gyroData[2] * g_icm_accgyro.gyroScale * M_PI / 180.0f);
-
-    // 加速度计数据处理：LSB → g
-    Acc_filt.X = (float)(g_icm_accgyro.accData[0] * g_icm_accgyro.accScale);
-    Acc_filt.Y = (float)(g_icm_accgyro.accData[1] * g_icm_accgyro.accScale);
-    Acc_filt.Z = (float)(g_icm_accgyro.accData[2] * g_icm_accgyro.accScale);
-
-    // 首次记录初始偏置（用于姿态归零）
-    if (!init_bias_recorded && IMU_USE_INIT_BIAS)
+    // 单轴为零是正常数据。接近零重力时只积分陀螺仪，不归一化零向量。
+    if (a2 > 1.0e-6f)
     {
-        init_acc_bias[0]   = Acc_filt.X;
-        init_acc_bias[1]   = Acc_filt.Y;
-        init_acc_bias[2]   = Acc_filt.Z;
-        init_bias_recorded = true;
-        rt_kprintf("IMU init bias recorded: %.3f, %.3f, %.3f\n",
-                   init_acc_bias[0], init_acc_bias[1], init_acc_bias[2]);
+        float inv = 1.0f / sqrtf(a2);
+        ax *= inv;
+        ay *= inv;
+        az *= inv;
+        float vx = 2.0f * (q1 * q3 - q0 * q2);
+        float vy = 2.0f * (q0 * q1 + q2 * q3);
+        float vz = q0*q0 - q1*q1 - q2*q2 + q3*q3;
+        float ex = ay * vz - az * vy;
+        float ey = az * vx - ax * vz;
+        float ez = ax * vy - ay * vx;
+        exInt = 0.99f * (exInt + ex * imu_Ki);
+        eyInt = 0.99f * (eyInt + ey * imu_Ki);
+        ezInt = 0.99f * (ezInt + ez * imu_Ki);
+        float kp = IMU_CalcDynamicKp(gx, gy, gz);
+        gx += kp * ex + exInt;
+        gy += kp * ey + eyInt;
+        gz += kp * ez + ezInt;
     }
+
+    // 所有导数都使用同一时刻的四元数。
+    float w = q0 + (-q1 * gx - q2 * gy - q3 * gz) * HALF_DT;
+    float x = q1 + ( q0 * gx + q2 * gz - q3 * gy) * HALF_DT;
+    float y = q2 + ( q0 * gy - q1 * gz + q3 * gx) * HALF_DT;
+    float z = q3 + ( q0 * gz + q1 * gy - q2 * gx) * HALF_DT;
+    float qnorm2 = w*w + x*x + y*y + z*z;
+    if (!isfinite(qnorm2) || qnorm2 < 1.0e-8f)
+        return false;
+    float inv = 1.0f / sqrtf(qnorm2);
+    q0 = w * inv;
+    q1 = x * inv;
+    q2 = y * inv;
+    q3 = z * inv;
+
+    float sine = 2.0f * (q1 * q3 - q0 * q2);
+    if (sine > 1.0f) sine = 1.0f;
+    if (sine < -1.0f) sine = -1.0f;
+    angle->rol = asinf(sine) * RAD_TO_DEG;
+    angle->pit = atan2f(2.0f * (q2*q3 + q0*q1), q0*q0 - q1*q1 - q2*q2 + q3*q3) * RAD_TO_DEG;
+    if (fabsf(gyro->Z * RAD_TO_DEG) > 0.4f)
+        angle->yaw += gyro->Z * RAD_TO_DEG * HALF_DT * 2.0f;
+    return isfinite(angle->rol) && isfinite(angle->pit) && isfinite(angle->yaw);
 }
 
-// ==================== 核心姿态解算算法 ====================
-void IMUupdate(FLOAT_XYZ *Gyr_filt, FLOAT_XYZ *Acc_filt, FLOAT_ANGLE *Att_Angle)
+#ifdef MOON_ENABLE_BENCH_COMMANDS
+static void set_gain(int argc, char **argv, float *gain, float limit)
 {
-    float ax = Acc_filt->X, ay = Acc_filt->Y, az = Acc_filt->Z;
-    float gx = Gyr_filt->X, gy = Gyr_filt->Y, gz = Gyr_filt->Z;
-    float vx, vy, vz;
-    float ex, ey, ez;
-    float norm;
-
-    float q0q0 = q0 * q0;
-    float q0q1 = q0 * q1;
-    float q0q2 = q0 * q2;
-    float q0q3 = q0 * q3;
-    float q1q1 = q1 * q1;
-    float q1q2 = q1 * q2;
-    float q1q3 = q1 * q3;
-    float q2q2 = q2 * q2;
-    float q2q3 = q2 * q3;
-    float q3q3 = q3 * q3;
-
-    // 检查加速度计数据有效性
-    if (ax * ay * az == 0)
+    if (argc != 2 || !ready)
         return;
+    char *end;
+    float value = strtof(argv[1], &end);
+    if (end == argv[1] || *end || !isfinite(value) || value < 0 || value > limit)
+        return;
+    rt_enter_critical();
+    if (!g_flight_control.armed)
+        *gain = value;
+    rt_exit_critical();
+}
 
-    // 应用初始偏置修正（使姿态归零到设定基准）
-    if (IMU_USE_INIT_BIAS && init_bias_recorded)
+static void imu_set_Kp(int argc, char **argv) { set_gain(argc, argv, &imu_Kp, 2.0f); }
+static void imu_set_Ki(int argc, char **argv) { set_gain(argc, argv, &imu_Ki, 1.0f); }
+
+static void imu_calibrate(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    if (!ready || g_flight_control.armed)
+        return;
+    accgyroDev_t sample = g_icm_accgyro;
+    if (!icm42688_calibrate(&sample, true))
     {
-        ax -= (init_acc_bias[0] - IMU_ACC_INIT_BIAS_X);
-        ay -= (init_acc_bias[1] - IMU_ACC_INIT_BIAS_Y);
-        az -= (init_acc_bias[2] - IMU_ACC_INIT_BIAS_Z);
+        rt_kprintf("Calibration failed. Keep IMU level and stationary.\n");
+        return;
     }
-
-    // 归一化加速度计数据
-    norm = invSqrt(ax * ax + ay * ay + az * az);
-    ax   = ax * norm;
-    ay   = ay * norm;
-    az   = az * norm;
-
-    // 陀螺仪积分估计重力向量(机体坐标系)
-    vx = 2 * (q1 * q3 - q0 * q2);   // 矩阵(3,1)项
-    vy = 2 * (q0 * q1 + q2 * q3);   // 矩阵(3,2)项
-    vz = q0q0 - q1q1 - q2q2 + q3q3; // 矩阵(3,3)项
-
-    // 向量叉乘得到误差
-    ex = (ay * vz - az * vy);
-    ey = (az * vx - ax * vz);
-    ez = (ax * vy - ay * vx);
-
-    // 误差积分
-    exInt = exInt + ex * imu_Ki;
-    eyInt = eyInt + ey * imu_Ki;
-    ezInt = ezInt + ez * imu_Ki;
-
-    // 积分误差归一化（防止饱和）
-    exInt *= 0.99f;
-    eyInt *= 0.99f;
-    ezInt *= 0.99f;
-
-    // 动态计算Kp（根据角速度调整）
-    float current_Kp = IMU_CalcDynamicKp(gx, gy, gz);
-
-    // 将误差PI补偿到陀螺仪
-    gx = gx + current_Kp * ex + exInt;
-    gy = gy + current_Kp * ey + eyInt;
-    gz = gz + current_Kp * ez + ezInt;
-
-    // 四元数微分方程
-    q0 = q0 + (-q1 * gx - q2 * gy - q3 * gz) * halfT;
-    q1 = q1 + (q0 * gx + q2 * gz - q3 * gy) * halfT;
-    q2 = q2 + (q0 * gy - q1 * gz + q3 * gx) * halfT;
-    q3 = q3 + (q0 * gz + q1 * gy - q2 * gx) * halfT;
-
-    // 归一化四元数
-    norm = invSqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
-    q0   = q0 * norm;
-    q1   = q1 * norm;
-    q2   = q2 * norm;
-    q3   = q3 * norm;
-
-    // 四元数符号修正：防止 q 变成 -q 时显示跳变
-    static float last_q0 = 1;
-    if (q0 * last_q0 < 0)
+    rt_enter_critical();
+    if (!g_flight_control.armed)
     {
-        q0 = -q0;
-        q1 = -q1;
-        q2 = -q2;
-        q3 = -q3;
+        memcpy(g_icm_accgyro.accData_offset, sample.accData_offset, sizeof(sample.accData_offset));
+        memcpy(g_icm_accgyro.gyroData_offset, sample.gyroData_offset, sizeof(sample.gyroData_offset));
     }
-    last_q0 = q0;
-
-    // 发送四元数数据给上位机
-    // ANO_DT_Send_Att_RawData(q0, q1, q2, q3);
-
-    // 四元数转换成欧拉角(Z->Y->X)
-    // 偏航角YAW - 使用阈值过滤减少漂移
-    if ((Gyr_filt->Z * RadtoDeg > 0.4f) || (Gyr_filt->Z * RadtoDeg < -0.4f))
-    {
-        Att_Angle->yaw += Gyr_filt->Z * RadtoDeg * halfT * 2.0f; // 0 - 2
-    }
-
-    // 横滚角ROLL
-    Att_Angle->rol = asin(2.0f * (q1 * q3 - q0 * q2)) * RadtoDeg;
-
-    // 俯仰角PITCH
-    Att_Angle->pit = atan2(2.0f * q2 * q3 + 2.0f * q0 * q1, q0q0 - q1q1 - q2q2 + q3q3) * RadtoDeg;
+    rt_exit_critical();
 }
+MSH_CMD_EXPORT(imu_set_Kp, set IMU Kp);
+MSH_CMD_EXPORT(imu_set_Ki, set IMU Ki);
+MSH_CMD_EXPORT(imu_calibrate, calibrate level stationary IMU);
+#endif
 
-// ==================== IMU初始化函数 ====================
-void IMU_init(void)
+static void imu_show_Kp_Ki(void)
 {
-    // 初始化信号量
-    imu_sem = rt_sem_create("imu_sem", 0, RT_IPC_FLAG_PRIO);
-
-    accgyro_init(&g_icm_accgyro);
+    rt_kprintf("IMU Kp x10000=%d Ki x10000=%d\n", (int)(imu_Kp * 10000), (int)(imu_Ki * 10000));
 }
 
-void imu_set_Kp(int argc, char *argv[])
+static void imu_calibrate_show(void)
 {
-    imu_Kp = atof(argv[1]);
+    const accgyroDev_t *d = &g_icm_accgyro;
+    rt_kprintf("IMU offsets (LSB) gyro=%d %d %d acc=%d %d %d\n",
+               d->gyroData_offset[0], d->gyroData_offset[1], d->gyroData_offset[2],
+               d->accData_offset[0], d->accData_offset[1], d->accData_offset[2]);
 }
-
-void imu_set_Ki(int argc, char *argv[])
-{
-    imu_Ki = atof(argv[1]);
-}
-
-void imu_show_Kp_Ki(void)
-{
-    char str[64];
-    sprintf(str, "imu_Kp = %f, imu_Ki = %f\r\n", imu_Kp, imu_Ki);
-    rt_kprintf(str);
-}
-
-// ==================== 手动校准功能 ====================
-void imu_calibrate(int argc, char *argv[])
-{
-    rt_kprintf("Starting accelerometer calibration...\n");
-    rt_kprintf("Please keep the aircraft level and stationary!\n");
-
-    // 采样200次取平均
-    float   sum_ax = 0, sum_ay = 0, sum_az = 0;
-    int32_t count = 200;
-
-    for (int i = 0; i < count; i++)
-    {
-        g_icm_accgyro.readAcc(&g_icm_accgyro);
-        sum_ax += (float)g_icm_accgyro.accData[0] * g_icm_accgyro.accScale;
-        sum_ay += (float)g_icm_accgyro.accData[1] * g_icm_accgyro.accScale;
-        sum_az += (float)g_icm_accgyro.accData[2] * g_icm_accgyro.accScale;
-        rt_thread_mdelay(5);
-    }
-
-    // 计算零偏（假设水平放置时Z轴应为1g）
-    acc_offset[0] = sum_ax / count - 0.0f; // X轴期望为0
-    acc_offset[1] = sum_ay / count - 0.0f; // Y轴期望为0
-    acc_offset[2] = sum_az / count - 1.0f; // Z轴期望为1g
-
-    rt_kprintf("Calibration done!\n");
-    rt_kprintf("acc_offset: X=%.4f Y=%.4f Z=%.4f\n",
-               acc_offset[0], acc_offset[1], acc_offset[2]);
-}
-
-void imu_calibrate_show(void)
-{
-    rt_kprintf("Current acc_offset: X=%.4f Y=%.4f Z=%.4f\n",
-               acc_offset[0], acc_offset[1], acc_offset[2]);
-    rt_kprintf("init_acc_bias: X=%.3f Y=%.3f Z=%.3f\n",
-               init_acc_bias[0], init_acc_bias[1], init_acc_bias[2]);
-    rt_kprintf("init_bias_recorded: %d\n", init_bias_recorded);
-}
-
-MSH_CMD_EXPORT(imu_set_Kp, "set imu Kp");
-MSH_CMD_EXPORT(imu_set_Ki, "set imu Ki");
-MSH_CMD_EXPORT(imu_show_Kp_Ki, "show imu Kp and Ki");
-MSH_CMD_EXPORT(imu_calibrate, "calibrate acc offset");
-MSH_CMD_EXPORT(imu_calibrate_show, "show acc offset");
+MSH_CMD_EXPORT(imu_show_Kp_Ki, show IMU gains);
+MSH_CMD_EXPORT(imu_calibrate_show, show IMU offsets);

@@ -15,7 +15,7 @@
 static uint32_t zigzag_encode(int32_t value)
 {
     // (value << 1) ^ (value >> 31)
-    return (uint32_t)((value << 1) ^ (value >> 31));
+    return ((uint32_t)value << 1) ^ (uint32_t)-(value < 0);
 }
 
 /**

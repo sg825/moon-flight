@@ -11,10 +11,7 @@
 #include "at32f435_437_crm.h"
 #include "at32f435_437_dma.h"
 #include "at32f435_437_wk_config.h"
-#include "dshot600.h"
-#include <rtdbg.h>
 #include <rtthread.h>
-#include <string.h>
 
 /* Private variables ---------------------------------------------------------*/
 // DMA缓冲区（4通道独立缓冲区）
@@ -23,7 +20,6 @@ static uint16_t dshot_dma_buffer[DSHOT_CHANNEL_MAX][DSHOT_BITBANG_DMA_BUFFER_SIZ
 static uint16_t channel_throttle[DSHOT_CHANNEL_MAX]  = {DSHOT_THROTTLE_MIN};
 static uint8_t  channel_telemetry[DSHOT_CHANNEL_MAX] = {0};
 
-uint16_t Test_Throttle = DSHOT_THROTTLE_MAX;
 
 /* Private functions prototypes ---------------------------------------------*/
 // 计算DShot数据包校验和（对12位数据计算4位校验和）
@@ -49,13 +45,14 @@ bool dshot600_init(void)
 {
 
     // 初始化DMA缓冲区
-    // 默认填充逻辑0（低电平），确保空闲状态正确
+    // 16 个零位构成停机帧，末尾额外的 0 占空比用于空闲。
     for (uint8_t ch = 0; ch < DSHOT_CHANNEL_MAX; ch++)
     {
         for (uint8_t i = 0; i < DSHOT_DMA_BUFFER_SIZE; i++)
         {
-            dshot_dma_buffer[ch][i] = DSHOT600_BIT_0_CCR; // 默认填充逻辑0（空闲状态）
+            dshot_dma_buffer[ch][i] = DSHOT600_BIT_0_CCR;
         }
+        dshot_dma_buffer[ch][DSHOT_PACKET_LENGTH] = 0;
     }
 
     // 1. 确保TMR3时钟使能（APB1）
@@ -160,7 +157,7 @@ static uint16_t dshot600_compose_packet(uint16_t value, uint8_t telemetry)
  *
  * 根据betaflight实现，添加帧间隔位以避免CRC错误：
  * - 填充16位DShot数据
- * - 添加2位间隔位保持线路在空闲状态（低电平）
+ * - 添加1位间隔位保持线路在空闲状态（低电平）
  * - 确保ESC能正确采样最后的bit
  */
 static void dshot600_fill_dma_buffer(uint16_t *dma_buf, uint16_t packet)
@@ -177,6 +174,7 @@ static void dshot600_fill_dma_buffer(uint16_t *dma_buf, uint16_t packet)
             dma_buf[i] = DSHOT600_BIT_0_CCR; // 逻辑0
         }
     }
+    dma_buf[DSHOT_PACKET_LENGTH] = 0;
 }
 
 /**
@@ -187,11 +185,8 @@ static void dshot600_fill_dma_buffer(uint16_t *dma_buf, uint16_t packet)
  */
 void dshot600_send_packet(dshot_channel_e channel, uint16_t value)
 {
-    if (channel >= DSHOT_CHANNEL_MAX)
+    if ((unsigned)channel >= DSHOT_CHANNEL_MAX)
         return;
-
-    if (value > Test_Throttle)
-        value = Test_Throttle;
 
     // 更新通道状态
     channel_throttle[channel] = value;
@@ -202,7 +197,6 @@ void dshot600_send_packet(dshot_channel_e channel, uint16_t value)
     dshot600_fill_dma_buffer(dshot_dma_buffer[channel], packet);
     // 3. 根据通道选择对应的DMA和定时器寄存器
     // 在Normal模式下，需要先禁用DMA通道，重新配置后再启用
-    rt_uint32_t e;
     switch (channel)
     {
     case DSHOT_CHANNEL_1:
@@ -303,77 +297,3 @@ void dshot600_led_control(dshot_channel_e channel, uint8_t led_num, uint8_t on_o
     uint8_t cmd_base = on_off ? DSHOT_CMD_LED_1_ON : DSHOT_CMD_LED_1_OFF;
     dshot600_send_packet(channel, cmd_base + (led_num - 1) * 2);
 }
-
-/* 持续发送测试变量 */
-uint8_t         g_dshot_run_enable   = 0;
-uint16_t        g_dshot_run_throttle = 0;
-dshot_channel_e g_dshot_run_channel  = DSHOT_CHANNEL_1;
-
-static void dshot_channel_cmd(int argc, char **argv)
-{
-    if (argc < 2)
-    {
-        LOG_I("Usage: dshot_set <channel>\n");
-        LOG_I("  channel: 0-4\n");
-        return;
-    }
-
-    uint8_t channel = atoi(argv[1]);
-
-    if (channel >= DSHOT_CHANNEL_MAX)
-    {
-        LOG_I("Error: channel must be 0-3\n");
-        return;
-    }
-
-    g_dshot_run_channel = channel;
-    LOG_I("Channel set to %d\n", channel);
-}
-MSH_CMD_EXPORT(dshot_channel_cmd, dshot_set<channel> - Set channel in real - time);
-
-/**
- * @brief  dshot_set 命令 - 实时修改油门值
- * 用法: dshot_set <throttle>
- * 说明: 在 dshot_run 运行期间实时修改油门值
- */
-static void dshot_throttle_cmd(int argc, char **argv)
-{
-    if (argc < 2)
-    {
-        LOG_I("Usage: dshot_set <throttle>\n");
-        LOG_I("  throttle: 48-2047\n");
-        return;
-    }
-
-    uint16_t throttle = atoi(argv[1]);
-
-    if (throttle < DSHOT_THROTTLE_MIN_POWER || throttle > DSHOT_THROTTLE_MAX)
-    {
-        LOG_I("Error: throttle must be %d-%d\n", DSHOT_THROTTLE_MIN_POWER, DSHOT_THROTTLE_MAX);
-        return;
-    }
-
-    g_dshot_run_throttle = throttle;
-    LOG_I("Throttle set to %d\n", throttle);
-}
-MSH_CMD_EXPORT(dshot_throttle_cmd, dshot_set<throttle> - Set throttle in real - time);
-
-/**
- * @brief  dshot_arm 命令 - 解锁电调，同时也是锁定电机的命令
- */
-static void dshot_arm_cmd(int argc, char **argv)
-{
-    LOG_I("Starting ESC arming sequence ");
-
-    g_dshot_run_enable   = 1;
-    g_dshot_run_throttle = 0;
-}
-MSH_CMD_EXPORT(dshot_arm_cmd, dshot_arm - Arm ESC);
-
-static void dshot_stop_cmd(int argc, char **argv)
-{
-    LOG_I("Starting ESC arming sequence ");
-
-    g_dshot_run_enable = 0;
-}
-MSH_CMD_EXPORT(dshot_stop_cmd, dshot_stop - Stop ESC);

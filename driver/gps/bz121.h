@@ -8,6 +8,8 @@
 // ==================== UART配置 ====================
 #define GPS_UART_DEVICE_NAME "uart2"
 #define GPS_UART_BAUDRATE    115200
+#define GPS_MAX_AGE_MS       500U
+#define GPS_PDOP_MAX         300U
 
 // ==================== u-blox协议定义 ====================
 
@@ -60,16 +62,19 @@ typedef struct
     uint16_t ms;     // 毫秒
 
     // 精度
-    uint16_t hDOP; // 水平精度因子 (HDOP * 100)
-    uint16_t vDOP; // 垂直精度因子 (VDOP * 100)
-    int32_t  hAcc; // 水平精度估计 (mm)
-    int32_t  vAcc; // 垂直精度估计 (mm)
+    uint16_t pDOP; // NAV-PVT 位置精度因子 * 100
+    uint16_t hDOP; // 旧版 ANO 兼容字段，值为 pDOP
+    uint32_t hAcc; // 水平精度估计 (mm)
+    uint32_t vAcc; // 垂直精度估计 (mm)
 
     // 速度精度
     uint32_t sAcc; // 速度精度估计 (mm/s)
 
     // 数据有效性
     uint32_t update_ms; // 最后更新时刻
+    uint32_t itow_ms;
+    uint32_t sequence;
+    bool invalid_llh;
 } gps_data_t;
 
 // ==================== GPS设备结构体 ====================

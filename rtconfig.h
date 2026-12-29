@@ -411,7 +411,11 @@
 
 /* Hardware Drivers Config */
 
-#define SOC_AT32F435ZMT7
+#define SOC_AT32F435RGT7
+
+/* Report RX buffer saturation and SPI failures via fc_status, never polled
+ * UART output while interrupts are disabled or the SPI bus is locked. */
+#define MOON_IO_ERROR_COUNTERS
 
 /* Onboard Peripheral Drivers */
 
@@ -424,7 +428,9 @@
 #define BSP_USING_UART
 #define BSP_USING_UART1
 #define BSP_UART1_RX_USING_DMA
+#ifndef MOON_SD_BENCH
 #define BSP_USING_UART2
+#endif
 #define BSP_USING_UART3
 #define BSP_USING_SPI
 #define BSP_USING_SPI1

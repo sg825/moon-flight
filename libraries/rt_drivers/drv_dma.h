@@ -32,7 +32,7 @@ extern "C" {
 struct dma_config {
     dma_type *dma_x;
     rt_uint8_t channel_index;
-    rt_bool_t dma_done;
+    volatile rt_bool_t dma_done; /* Set by DMA completion ISR. */
     dma_channel_type *dma_channel;
     crm_periph_clock_type dma_clock;
     IRQn_Type dma_irqn;

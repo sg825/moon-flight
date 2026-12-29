@@ -12,15 +12,16 @@ typedef struct {
     float vel_n;   // 北向速度 (m/s)
     float vel_e;   // 东向速度 (m/s)
 
-    // 气压计零偏估计 (m)
-    float baro_bias;
+    float baro_alt; // 滤波后的气压高度 (m)
 
     // 协方差矩阵（简化为对角元素）
-    float P[5];  // pos_n, pos_e, vel_n, vel_e, baro_bias 的方差
+    float P[5];  // pos_n, pos_e, vel_n, vel_e, baro_alt 的方差
 
     // 参考位置（用于经纬度转米）
     float ref_lat;   // 参考纬度 (deg)
     float ref_lon;   // 参考经度 (deg)
+    int32_t ref_lat_e7;
+    int32_t ref_lon_e7;
 
     // 过程噪声
     float q_pos;     // 位置过程噪声
@@ -51,7 +52,7 @@ extern position_ekf_t g_position_ekf;
 void position_ekf_init(position_ekf_t *ekf, float init_lat, float init_lon);
 
 /**
- * @brief EKF预测步骤（每周期调用，8kHz）
+ * @brief EKF预测步骤（位置线程按实测周期调用）
  * @param ekf EKF结构体指针
  * @param dt 时间步长 (秒)
  */
@@ -64,12 +65,12 @@ void position_ekf_predict(position_ekf_t *ekf, float dt);
  * @param lon 经度 (deg * 1e-7)
  * @param vel_n 北向速度 (m/s)
  * @param vel_e 东向速度 (m/s)
- * @param hdop 水平精度因子 (*100)
+ * @param pdop 位置精度因子 (*100)
  */
 void position_ekf_update_gps(position_ekf_t *ekf,
                               int32_t lat, int32_t lon,
                               float vel_n, float vel_e,
-                              uint16_t hdop);
+                              uint16_t pdop);
 
 /**
  * @brief 气压计高度更新

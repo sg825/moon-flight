@@ -20,6 +20,7 @@ typedef struct
     float ki;     // 积分增益
     float kd;     // 微分增益
     float sum;    // 积分累计
+    bool has_prev;
     float prev;   // 上一次误差（用于微分）
     float output; // PID输出
     float limit;  // 输出限幅
@@ -87,6 +88,12 @@ typedef struct
     // 状态
     uint8_t armed;     // 武装状态
     uint8_t ekf_ready; // EKF就绪
+    bool arm_permitted;   // 上电、异常、重连后，先收到锁定指令
+    bool hold_inhibited;  // 定位丢失后需重新拨动模式开关
+    bool heading_valid;
+    float heading_deg;    // 绝对航向，正北为零，顺时针为正
+    float roll_trim, pitch_trim;
+    uint8_t angle_div, position_div;
 } flight_control_t;
 
 // ==================== 函数声明 ====================
@@ -98,7 +105,7 @@ typedef struct
 void flight_control_init(flight_control_t *fc);
 
 /**
- * @brief 飞行控制更新（8kHz调用）
+ * @brief 飞行控制更新（4kHz调用）
  * @param fc 飞行控制结构体
  */
 void flight_control_update(flight_control_t *fc);
@@ -152,12 +159,13 @@ void flight_control_set_gyro(flight_control_t *fc,
 void flight_control_set_position(flight_control_t *fc,
                                  float north, float east, float alt);
 
-/**
- * @brief 武装/解缆
- * @param fc 飞行控制结构体
- * @param armed true-武装, false-解缆
- */
-void flight_control_set_armed(flight_control_t *fc, uint8_t armed);
+// 每个控制周期，先更新传感器和遥控器，再调 flight_control_update。
+void flight_control_inhibit(flight_control_t *fc);
+void flight_control_switches(flight_control_t *fc, bool valid, int16_t arm, int16_t mode);
+uint16_t flight_motor_command(float value, bool armed);
+bool flight_control_start(void);
+bool flight_heading_deg(float *heading);
+extern float rate_limit_max;
 
 /**
  * @brief 获取电机输出

@@ -121,5 +121,7 @@ typedef struct
 extern accgyroDev_t g_icm_accgyro; // 惯导设备实例
 
 bool accgyro_init(accgyroDev_t *dev);
+bool icm42688_read_sample(accgyroDev_t *dev);
+bool icm42688_calibrate(accgyroDev_t *dev, bool level);
 
 #endif

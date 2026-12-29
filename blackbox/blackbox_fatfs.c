@@ -9,7 +9,7 @@
 #include "ff.h"
 #include <rtdbg.h>
 #include <rtthread.h>
-#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 /* ==================== 私有变量 ==================== */
@@ -18,6 +18,7 @@
 static uint8_t  write_buffer[BB_BUFFER_SIZE];
 static uint32_t buffer_pos = 0;
 static uint32_t file_size  = 0;
+static bool sync_pending;
 
 // FatFS 文件对象
 static FATFS fat_fs;
@@ -54,33 +55,7 @@ bool bb_fatfs_init(void)
     {
         LOG_E("BB FatFS f_mount failed: %d", res);
 
-        /* 检查是否需要格式化 */
-        if (res == FR_NO_FILESYSTEM)
-        {
-            LOG_W("BB FatFS No filesystem, formatting...");
-            uint8_t   workbuf[4096];
-            MKFS_PARM mkfs_opt = {0};
-            mkfs_opt.fmt       = FM_ANY | FM_SFD;
-            res                = f_mkfs("", &mkfs_opt, workbuf, sizeof(workbuf));
-            if (res != FR_OK)
-            {
-                LOG_E("BB FatFS format failed: %d", res);
-                return false;
-            }
-            LOG_I("BB FatFS format done");
-
-            /* 重新挂载 */
-            res = f_mount(&fat_fs, "", 1);
-            if (res != FR_OK)
-            {
-                LOG_E("BB FatFS remount failed: %d", res);
-                return false;
-            }
-        }
-        else
-        {
-            return false;
-        }
+        return false;
     }
 
     LOG_I("BB FatFS init OK");
@@ -95,14 +70,17 @@ bool bb_fatfs_open(void)
     FRESULT res;
     char    filename[32];
 
-    /* 递增日志编号 */
-    g_log_number++;
-
-    /* 生成文件名: BBL000.bbl */
-    snprintf(filename, sizeof(filename), "BBL%03u.bbl", g_log_number);
-
-    /* 创建/打开文件 */
-    res = f_open(&fil, filename, FA_CREATE_ALWAYS | FA_WRITE);
+    // Atomic create, including across reboots. BBL + five digits fits 8.3.
+    if (g_bb_storage.logging)
+        return false;
+    do
+    {
+        if (g_log_number >= 99999)
+            return false;
+        ++g_log_number;
+        snprintf(filename, sizeof(filename), "BBL%03u.bbl", (unsigned)g_log_number);
+        res = f_open(&fil, filename, FA_CREATE_NEW | FA_WRITE);
+    } while (res == FR_EXIST);
     if (res != FR_OK)
     {
         LOG_E("BB FatFS open file failed: %d, %s", res, filename);
@@ -112,6 +90,7 @@ bool bb_fatfs_open(void)
     /* 重置状态 */
     buffer_pos = 0;
     file_size  = 0;
+    sync_pending = false;
 
     /* 清空缓冲区 */
     memset(write_buffer, 0, BB_BUFFER_SIZE);
@@ -134,10 +113,12 @@ void bb_fatfs_close(void)
     }
 
     /* 刷新缓冲区 */
-    bb_fatfs_flush();
+    if (!bb_fatfs_flush())
+        LOG_E("BB final flush failed");
 
     /* 关闭文件 */
-    f_close(&fil);
+    if (f_close(&fil) != FR_OK)
+        LOG_E("BB close failed");
 
     LOG_I("BB FatFS closed: log_%03u, size=%u", g_log_number, file_size);
 
@@ -191,25 +172,30 @@ bool bb_fatfs_write(const uint8_t *data, uint32_t len)
  */
 bool bb_fatfs_flush(void)
 {
-    UINT bw;
+    UINT bw = 0;
 
-    if (!g_bb_storage.logging || buffer_pos == 0)
-    {
-        return true;
-    }
-
-    /* 写入文件 */
-    FRESULT res = f_write(&fil, write_buffer, buffer_pos, &bw);
-    if (res != FR_OK)
-    {
-        LOG_E("BB FatFS write failed: %d", res);
+    if (!g_bb_storage.logging)
         return false;
+    if (buffer_pos)
+    {
+        FRESULT res = f_write(&fil, write_buffer, buffer_pos, &bw);
+        if (bw > buffer_pos)
+            return false;
+        if (bw)
+            sync_pending = true;
+        file_size += bw;
+        buffer_pos -= bw;
+        if (buffer_pos)
+            memmove(write_buffer, write_buffer + bw, buffer_pos);
+        if (res != FR_OK || buffer_pos)
+        {
+            LOG_E("BB FatFS write incomplete: %d", res);
+            return false;
+        }
     }
-
-    /* 更新状态 */
-    file_size += buffer_pos;
-    buffer_pos = 0;
-
+    if (sync_pending && f_sync(&fil) != FR_OK)
+        return false;
+    sync_pending = false;
     return true;
 }
 

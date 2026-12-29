@@ -24,23 +24,139 @@ from collections import deque
 from datetime import datetime
 import random
 
-import serial
-import numpy as np
-import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d import Axes3D
-import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from decimal import Decimal, InvalidOperation
 
-# 设置中文字体，解决中文显示问题
-plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS']
-plt.rcParams['axes.unicode_minus'] = False
-# 解决matplotlib在tkinter中卡顿问题
-plt.rcParams['figure.autolayout'] = True
+# 0x30 的定位类型直接沿用 UBX-NAV-PVT fixType。
+GPS_FIX_LABELS = {0: "无定位", 1: "航位推算", 2: "2D定位", 3: "3D定位",
+                  4: "GNSS+推算", 5: "仅授时"}
+RATE_DEFAULTS = (0.0017, 0.0017, 0.0025, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 360)
+PID_FIELDS = tuple(f"{gain}_{axis}" for gain in ("kp", "ki", "kd")
+                   for axis in ("roll", "pitch", "yaw")) + ("rate_limit",)
+
+
+def ano_verify_checksum(frame):
+    if len(frame) < 6 or frame[:2] != b'\xaa\xff' or len(frame) != frame[3] + 6:
+        return False
+    total = cumulative = 0
+    for byte in frame[:-2]:
+        total += byte
+        cumulative += total
+    return (total & 255, cumulative & 255) == (frame[-2], frame[-1])
+
+
+class AnoStream:
+    """串口混合流。返回通过校验的 ANO 帧(bytes)及完整文本行(str)。"""
+    HEADER = b'\xaa\xff'
+    LENGTHS = {1: 13, 2: 14, 3: 7, 4: 9, 0x30: 23, 0x40: 20, 0x41: 8,
+               0xF1: 20, 0xF4: 20}
+
+    def __init__(self):
+        self.buffer = bytearray()
+        self.text = bytearray()
+        self.wait_since = None
+
+    def _drop_bad(self, count):
+        # 错帧有可能吞掉后续帧头的一部分。优先保留后续 AA FF 或末尾的 AA。
+        pos = self.buffer.find(self.HEADER, 1, count + 1)
+        if pos < 0:
+            pos = count - (count > 1 and self.buffer[count - 1] == 0xaa)
+        del self.buffer[:pos]
+
+    def feed(self, data, now=None):
+        now = time.monotonic() if now is None else now
+        events = []
+        buf = self.buffer
+        if self.wait_since is not None and now - self.wait_since >= 0.25:
+            self._drop_bad(len(buf))
+            self.wait_since = None
+        buf.extend(data)
+        while buf:
+            header = buf.find(self.HEADER)
+            if header != 0:
+                # 只在帧外找换行。单独的 AA 可能是下一批数据的帧头。
+                end = header if header > 0 else len(buf) - (buf[-1] == 0xaa)
+                if end:
+                    self.text.extend(buf[:end])
+                    del buf[:end]
+                    lines = self.text.split(b'\n')
+                    self.text = lines.pop()[-2048:]
+                    for raw in lines:
+                        line = raw.decode('utf-8', errors='replace').strip()
+                        if line:
+                            events.append(line)
+                    self.wait_since = None
+                    continue
+            if len(buf) >= 4:
+                size = buf[3] + 6
+                # 最长已支持的载荷为 23 字节。过大的未知长度可能来自连续两个帧头。
+                if buf[3] > 64 or buf[3] != self.LENGTHS.get(buf[2], buf[3]):
+                    self._drop_bad(min(len(buf), size))
+                    self.wait_since = None
+                    continue
+                if len(buf) >= size:
+                    frame = bytes(buf[:size])
+                    if ano_verify_checksum(frame):
+                        events.append(frame)
+                        del buf[:size]
+                    else:
+                        self._drop_bad(size)
+                    self.wait_since = None
+                    continue
+            if self.wait_since is None:
+                self.wait_since = now
+            break
+        return events
+
+
+def decode_rate_pid(frame):
+    """F1 兼容百分之一精度，F4 使用万分之一。末项为整数 deg/s。"""
+    if not ano_verify_checksum(frame) or frame[2] not in (0xF1, 0xF4) or frame[3] != 20:
+        raise ValueError("PID 数据帧无效")
+    values = struct.unpack_from('<10h', frame, 4)
+    scale = 10000 if frame[2] == 0xF4 else 100
+    return tuple(v / scale for v in values[:9]) + (values[9],)
+
+
+def rate_commands(fields):
+    """发送前校验全部输入，禁止把越界值或额外命令拼进串口。"""
+    try:
+        gains = [Decimal(value.strip()) for value in fields[:9]]
+        limit = Decimal(fields[9].strip())
+    except (InvalidOperation, IndexError) as exc:
+        raise ValueError("请填写完整的数字参数") from exc
+    if any(not v.is_finite() or not 0 <= v <= Decimal('3.2767')
+           or v != v.quantize(Decimal('0.0001')) for v in gains):
+        raise ValueError("增益范围 0 至 3.2767，最多四位小数")
+    if not limit.is_finite() or not 1 <= limit <= 2000 or limit != int(limit):
+        raise ValueError("角速度上限须为 1 至 2000 的整数")
+    values = [f"{v:.4f}" for v in gains]
+    commands = [f"fc_set_rate_{k} {' '.join(values[i:i+3])}\r\n"
+                for k, i in zip(('kp', 'ki', 'kd'), (0, 3, 6))]
+    return commands + [f"fc_set_rate_limit {int(limit)}\r\n"]
+
+
+def _load_gui():
+    # 纯协议解析和离线测试不依赖图形库或串口。
+    global serial, np, plt, tk, ttk, scrolledtext, messagebox, FigureCanvasTkAgg
+    import serial
+    import numpy as np
+    import matplotlib.pyplot as plt
+    from mpl_toolkits.mplot3d import Axes3D
+    import tkinter as tk
+    from tkinter import ttk, scrolledtext, messagebox
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+    # 设置中文字体，解决中文显示问题
+    plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS']
+    plt.rcParams['axes.unicode_minus'] = False
+    # 解决matplotlib在tkinter中卡顿问题
+    plt.rcParams['figure.autolayout'] = True
 
 
 class DroneGroundStation:
     def __init__(self):
+        _load_gui()
+        self._last_pid = None
         # 串口配置
         self.serial_port = None
         self.baud_rate = 115200
@@ -64,7 +180,7 @@ class DroneGroundStation:
 
         # GPS数据
         self.gps_data = {
-            'fix_sta': 0,          # 定位状态 (0=无定位, 1=2D, 2=3D)
+            'fix_sta': 0,          # UBX 定位类型
             's_num': 0,            # 卫星数量
             'lng': 0,             # 经度 (deg * 1e7)
             'lat': 0,             # 纬度 (deg * 1e7)
@@ -421,41 +537,20 @@ class DroneGroundStation:
         self.log_text.config(state=tk.DISABLED)
         self.log_message("日志已清空")
 
-    def _update_pid_display(self, kp_r, kp_p, kp_y, ki_r, ki_p, ki_y, kd_r, kd_p, kd_y, limit):
-        """在主线程中更新PID参数显示"""
-        try:
-            # 更新输入框显示值
-            self.kp_roll.delete(0, tk.END)
-            self.kp_roll.insert(0, f"{kp_r:.2f}")
-            self.kp_pitch.delete(0, tk.END)
-            self.kp_pitch.insert(0, f"{kp_p:.2f}")
-            self.kp_yaw.delete(0, tk.END)
-            self.kp_yaw.insert(0, f"{kp_y:.2f}")
-
-            self.ki_roll.delete(0, tk.END)
-            self.ki_roll.insert(0, f"{ki_r:.2f}")
-            self.ki_pitch.delete(0, tk.END)
-            self.ki_pitch.insert(0, f"{ki_p:.2f}")
-            self.ki_yaw.delete(0, tk.END)
-            self.ki_yaw.insert(0, f"{ki_y:.2f}")
-
-            self.kd_roll.delete(0, tk.END)
-            self.kd_roll.insert(0, f"{kd_r:.2f}")
-            self.kd_pitch.delete(0, tk.END)
-            self.kd_pitch.insert(0, f"{kd_p:.2f}")
-            self.kd_yaw.delete(0, tk.END)
-            self.kd_yaw.insert(0, f"{kd_y:.2f}")
-
-            self.rate_limit.delete(0, tk.END)
-            self.rate_limit.insert(0, f"{limit:.0f}")
-
-            # 更新当前参数显示标签（动态从板子读取）
-            params_text = f"当前参数:\nKp: {kp_r:.2f}, {kp_p:.2f}, {kp_y:.2f}\nKi: {ki_r:.2f}, {ki_p:.2f}, {ki_y:.2f}\nKd: {kd_r:.2f}, {kd_p:.2f}, {kd_y:.2f}\n上限: {limit:.0f} deg/s"
-            self.current_params_label.config(text=params_text)
-
-            self.log_message(f"收到PID参数: Kp({kp_r:.2f}/{kp_p:.2f}/{kp_y:.2f}) Ki({ki_r:.2f}/{ki_p:.2f}/{ki_y:.2f}) Kd({kd_r:.2f}/{kd_p:.2f}/{kd_y:.2f}) Limit={limit:.0f}")
-        except Exception as e:
-            self.log_message(f"更新PID显示失败: {e}")
+    def _update_pid_display(self, *params):
+        """收到的参数先缓存。调参页可能尚未创建，也可能正在编辑。"""
+        changed = params != self._last_pid
+        self._last_pid = params
+        if not hasattr(self, 'current_params_label'):
+            return
+        values = [f"{v:.4f}" for v in params[:9]] + [f"{params[9]:.0f}"]
+        if changed:
+            for name, value in zip(PID_FIELDS, values):
+                entry = getattr(self, name)
+                entry.delete(0, 'end')
+                entry.insert(0, value)
+        rows = [f"{k}: {', '.join(values[i:i+3])}" for k, i in zip(('Kp', 'Ki', 'Kd'), (0, 3, 6))]
+        self.current_params_label.config(text='\n'.join(["当前参数", *rows, f"上限 {values[9]} deg/s"]))
 
     def update_status(self, text, color="red"):
         """更新连接状态标签"""
@@ -522,45 +617,36 @@ class DroneGroundStation:
         ttk.Label(param_frame, text="Kp (比例):").grid(row=0, column=0, columnspan=6, sticky='w', padx=5, pady=3)
         ttk.Label(param_frame, text="Roll:").grid(row=1, column=0, padx=5, pady=2, sticky='e')
         self.kp_roll = ttk.Entry(param_frame, width=10)
-        self.kp_roll.insert(0, "0")
         self.kp_roll.grid(row=1, column=1, padx=5, pady=2)
         ttk.Label(param_frame, text="Pitch:").grid(row=1, column=2, padx=5, pady=2, sticky='e')
         self.kp_pitch = ttk.Entry(param_frame, width=10)
-        self.kp_pitch.insert(0, "0")
         self.kp_pitch.grid(row=1, column=3, padx=5, pady=2)
         ttk.Label(param_frame, text="Yaw:").grid(row=1, column=4, padx=5, pady=2, sticky='e')
         self.kp_yaw = ttk.Entry(param_frame, width=10)
-        self.kp_yaw.insert(0, "0")
         self.kp_yaw.grid(row=1, column=5, padx=5, pady=2)
 
         # Ki
         ttk.Label(param_frame, text="Ki (积分):").grid(row=2, column=0, columnspan=6, sticky='w', padx=5, pady=(8, 2))
         ttk.Label(param_frame, text="Roll:").grid(row=3, column=0, padx=5, pady=2, sticky='e')
         self.ki_roll = ttk.Entry(param_frame, width=10)
-        self.ki_roll.insert(0, "0")
         self.ki_roll.grid(row=3, column=1, padx=5, pady=2)
         ttk.Label(param_frame, text="Pitch:").grid(row=3, column=2, padx=5, pady=2, sticky='e')
         self.ki_pitch = ttk.Entry(param_frame, width=10)
-        self.ki_pitch.insert(0, "0")
         self.ki_pitch.grid(row=3, column=3, padx=5, pady=2)
         ttk.Label(param_frame, text="Yaw:").grid(row=3, column=4, padx=5, pady=2, sticky='e')
         self.ki_yaw = ttk.Entry(param_frame, width=10)
-        self.ki_yaw.insert(0, "0")
         self.ki_yaw.grid(row=3, column=5, padx=5, pady=2)
 
         # Kd
         ttk.Label(param_frame, text="Kd (微分):").grid(row=4, column=0, columnspan=6, sticky='w', padx=5, pady=(8, 2))
         ttk.Label(param_frame, text="Roll:").grid(row=5, column=0, padx=5, pady=2, sticky='e')
         self.kd_roll = ttk.Entry(param_frame, width=10)
-        self.kd_roll.insert(0, "0")
         self.kd_roll.grid(row=5, column=1, padx=5, pady=2)
         ttk.Label(param_frame, text="Pitch:").grid(row=5, column=2, padx=5, pady=2, sticky='e')
         self.kd_pitch = ttk.Entry(param_frame, width=10)
-        self.kd_pitch.insert(0, "0")
         self.kd_pitch.grid(row=5, column=3, padx=5, pady=2)
         ttk.Label(param_frame, text="Yaw:").grid(row=5, column=4, padx=5, pady=2, sticky='e')
         self.kd_yaw = ttk.Entry(param_frame, width=10)
-        self.kd_yaw.insert(0, "0")
         self.kd_yaw.grid(row=5, column=5, padx=5, pady=2)
 
         # 角速度上限
@@ -568,7 +654,6 @@ class DroneGroundStation:
         rate_frame.pack(fill=tk.X, pady=(0, 10))
         ttk.Label(rate_frame, text="deg/s:").grid(row=0, column=0, padx=5, pady=5, sticky='e')
         self.rate_limit = ttk.Entry(rate_frame, width=10)
-        self.rate_limit.insert(0, "45")
         self.rate_limit.grid(row=0, column=1, padx=5, pady=5)
 
         # 发送按钮
@@ -576,11 +661,18 @@ class DroneGroundStation:
         send_frame.pack(fill=tk.X, pady=10)
         self.send_btn = ttk.Button(send_frame, text="发送参数", command=self.send_tune_params)
         self.send_btn.pack(side=tk.LEFT, padx=5)
+        ttk.Button(send_frame, text="读取参数", command=self.query_pid_params).pack(side=tk.LEFT, padx=5)
+        ttk.Label(send_frame, text="锁定电机后才能修改").pack(side=tk.LEFT, padx=5)
 
         # 当前参数显示
         self.current_params_label = ttk.Label(left_frame, text="当前参数:\n等待读取...",
                                               font=('Courier New', 9), foreground="#333333", justify='left')
         self.current_params_label.pack(fill=tk.X, pady=10)
+        params, self._last_pid = self._last_pid, None
+        self._update_pid_display(*(params or RATE_DEFAULTS))
+        if params is None:
+            self._last_pid = None
+            self.current_params_label.config(text="输入框为固件默认值，等待读取当前参数")
 
         # 右侧波形区
         right_frame = ttk.Frame(self.tune_view)
@@ -692,50 +784,13 @@ class DroneGroundStation:
             return
 
         try:
-            # 获取参数值
-            kp_r = self.kp_roll.get().strip()
-            kp_p = self.kp_pitch.get().strip()
-            kp_y = self.kp_yaw.get().strip()
-            ki_r = self.ki_roll.get().strip()
-            ki_p = self.ki_pitch.get().strip()
-            ki_y = self.ki_yaw.get().strip()
-            kd_r = self.kd_roll.get().strip()
-            kd_p = self.kd_pitch.get().strip()
-            kd_y = self.kd_yaw.get().strip()
-            rate = self.rate_limit.get().strip()
-
-            self.log_message(f"准备发送参数: Kp={kp_r}/{kp_p}/{kp_y}, Ki={ki_r}/{ki_p}/{ki_y}, Kd={kd_r}/{kd_p}/{kd_y}, Limit={rate}")
-
-            # 发送Kp
-            cmd = f"fc_set_rate_kp {kp_r} {kp_p} {kp_y}\r\n"
-            self.serial_port.write(cmd.encode('utf-8'))
-            self.log_message(f"已发送: {cmd.strip()}")
-            time.sleep(0.05)
-
-            # 发送Ki
-            cmd = f"fc_set_rate_ki {ki_r} {ki_p} {ki_y}\r\n"
-            self.serial_port.write(cmd.encode('utf-8'))
-            self.log_message(f"已发送: {cmd.strip()}")
-            time.sleep(0.05)
-
-            # 发送Kd
-            cmd = f"fc_set_rate_kd {kd_r} {kd_p} {kd_y}\r\n"
-            self.serial_port.write(cmd.encode('utf-8'))
-            self.log_message(f"已发送: {cmd.strip()}")
-            time.sleep(0.05)
-
-            # 发送角速度上限
-            cmd = f"fc_set_rate_limit {rate}\r\n"
-            self.serial_port.write(cmd.encode('utf-8'))
-            self.log_message(f"已发送: {cmd.strip()}")
-            time.sleep(0.05)
-
-            # 更新显示
-            params_text = f"当前参数:\nKp: {kp_r}, {kp_p}, {kp_y}\nKi: {ki_r}, {ki_p}, {ki_y}\nKd: {kd_r}, {kd_p}, {kd_y}\n上限: {rate} deg/s"
-            self.current_params_label.config(text=params_text)
-
-            self.log_message(f"参数已发送: Kp={kp_r}/{kp_p}/{kp_y}, Ki={ki_r}/{ki_p}/{ki_y}, Kd={kd_r}/{kd_p}/{kd_y}, Limit={rate}")
-
+            fields = [getattr(self, name).get() for name in PID_FIELDS]
+            for command in rate_commands(fields):
+                self.serial_port.write(command.encode('ascii'))
+                self.log_message(f"已发送 {command.strip()}")
+                time.sleep(0.05)
+            self.current_params_label.config(text="命令已发送，等待飞控回读确认")
+            self.query_pid_params()
         except Exception as e:
             messagebox.showerror("错误", f"发送失败: {str(e)}")
 
@@ -746,6 +801,7 @@ class DroneGroundStation:
             return
 
         try:
+            self._last_pid = None
             cmd = "fc_show_rate_params\r\n"
             self.serial_port.write(cmd.encode('utf-8'))
             self.log_message("已发送参数查询命令")
@@ -918,26 +974,7 @@ class DroneGroundStation:
             self.log_message(f"断开串口出错：{str(e)}")
 
     # ====================== 匿名科创ANO协议核心解析模块 ======================
-    def ano_verify_checksum(self, frame):
-        """
-        ANO协议校验和验证
-        :param frame: 完整ANO数据帧
-        :return: 校验通过返回True，失败返回False
-        """
-        if len(frame) < 6:
-            return False
-        data_len = frame[3]
-        # 计算范围：帧头+地址+功能码+数据段
-        calc_sum = 0
-        calc_add = 0
-        for i in range(data_len + 4):
-            calc_sum += frame[i]
-            calc_add += calc_sum
-        # 取低8位
-        calc_sum &= 0xFF
-        calc_add &= 0xFF
-        # 对比帧尾校验位
-        return (calc_sum == frame[-2]) and (calc_add == frame[-1])
+    ano_verify_checksum = staticmethod(ano_verify_checksum)
 
     def euler_angles_from_quaternion(self):
         """从四元数转换为欧拉角（避免万向节锁问题）"""
@@ -1086,9 +1123,9 @@ class DroneGroundStation:
                 n_spe = struct.unpack('<h', frame[18:20])[0]  # 北向速度 (cm/s)
                 e_spe = struct.unpack('<h', frame[20:22])[0]  # 东向速度 (cm/s)
                 d_spe = struct.unpack('<h', frame[22:24])[0]  # 下向速度 (cm/s)
-                pdop = frame[24]    # 定位精度
-                sacc = frame[25]    # 速度精度 (mm/s)
-                vacc = frame[26]    # 高度精度 (mm)
+                pdop = frame[24]    # 位置精度因子
+                sacc = frame[25] * 100    # 速度精度 (mm/s)
+                vacc = frame[26] * 100    # 高度精度 (mm)
 
                 # 更新GPS数据
                 self.gps_data['fix_sta'] = fix_sta
@@ -1103,24 +1140,8 @@ class DroneGroundStation:
                 self.gps_data['sacc'] = sacc
                 self.gps_data['vacc'] = vacc
 
-            # 功能码0xF1：PID参数（角速度环）
-            elif func_code == 0xF1 and data_len == 0x14:
-                # 解析22字节数据：Kp(Roll,Pitch,Yaw), Ki(3), Kd(3), limit
-                # 每个值 int16 * 100 发送
-                kp_roll = struct.unpack('<h', frame[4:6])[0] / 100.0
-                kp_pitch = struct.unpack('<h', frame[6:8])[0] / 100.0
-                kp_yaw = struct.unpack('<h', frame[8:10])[0] / 100.0
-                ki_roll = struct.unpack('<h', frame[10:12])[0] / 100.0
-                ki_pitch = struct.unpack('<h', frame[12:14])[0] / 100.0
-                ki_yaw = struct.unpack('<h', frame[14:16])[0] / 100.0
-                kd_roll = struct.unpack('<h', frame[16:18])[0] / 100.0
-                kd_pitch = struct.unpack('<h', frame[18:20])[0] / 100.0
-                kd_yaw = struct.unpack('<h', frame[20:22])[0] / 100.0
-                rate_limit = struct.unpack('<h', frame[22:24])[0]
-
-                # 更新参数显示（仅当在调参窗口时）
-                self.root.after(0, self._update_pid_display, kp_roll, kp_pitch, kp_yaw,
-                               ki_roll, ki_pitch, ki_yaw, kd_roll, kd_pitch, kd_yaw, rate_limit)
+            elif func_code in (0xF1, 0xF4) and data_len == 20:
+                self.root.after(0, self._update_pid_display, *decode_rate_pid(frame))
 
             # 记录数据
             self.append_data_log()
@@ -1130,114 +1151,47 @@ class DroneGroundStation:
             pass
 
     def receive_data_thread(self):
-        """ANO协议串口数据接收线程，帧头0xAA + 地址0xFF"""
-        frame_header = b'\xAA\xFF'
-        buffer = b''
-
-        while self.is_thread_running:
+        """按连接独立保存半帧，避免重连时拼入上个串口的数据。"""
+        port = self.serial_port
+        stream = AnoStream()
+        self._pid_lines = {}
+        while self.is_thread_running and self.serial_port is port:
             try:
-                if self.serial_port and self.serial_port.is_open and self.serial_port.in_waiting > 0:
-                    # 读取串口缓存数据
-                    data = self.serial_port.read(self.serial_port.in_waiting)
-                    buffer += data
-
-                    # 处理MSH命令返回的文本（非ANO帧）
-                    # 查找换行符，分割出行
-                    while b'\n' in buffer:
-                        line_end = buffer.index(b'\n')
-                        line = buffer[:line_end].decode('utf-8', errors='ignore').strip()
-                        buffer = buffer[line_end + 1:]
-                        # 解析PID参数返回
-                        if 'Rate Limit:' in line or 'Roll:' in line or 'Pitch:' in line or 'Yaw:' in line:
-                            self.parse_pid_response(line)
-                        elif line:
-                            self.log_message(f"飞控: {line}")
-
-                    # 循环查找完整ANO帧
-                    while frame_header in buffer:
-                        header_idx = buffer.index(frame_header)
-                        # 至少读取到帧头+地址+功能码+长度+校验位，才判断长度
-                        if len(buffer) - header_idx < 5:
-                            break
-                        # 获取数据长度，计算整帧长度
-                        data_len = buffer[header_idx + 3]
-                        full_frame_len = data_len + 6  # 帧头(2)+地址(1)+功能码(1)+数据+校验(2)
-                        # 数据足够完整帧
-                        if len(buffer) - header_idx >= full_frame_len:
-                            full_frame = buffer[header_idx:header_idx + full_frame_len]
-                            # 移除已处理数据
-                            buffer = buffer[header_idx + full_frame_len:]
-                            # 校验通过再解析
-                            if self.ano_verify_checksum(full_frame):
-                                self.parse_ano_frame(full_frame)
-                        else:
-                            break
+                count = min(port.in_waiting, 4096) if port and port.is_open else 0
+                for item in stream.feed(port.read(count) if count else b''):
+                    if isinstance(item, bytes):
+                        self.parse_ano_frame(item)
+                    elif not self.parse_pid_response(item):
+                        self.root.after(0, self.log_message, f"飞控 {item}")
                 time.sleep(0.005)
             except Exception as e:
                 if self.is_thread_running:
-                    self.log_message(f"数据接收异常：{str(e)}")
+                    self.root.after(0, self.log_message, f"数据接收异常 {e}")
                     time.sleep(0.5)
 
     def parse_pid_response(self, line):
-        """解析PID参数返回文本"""
+        """兼容 MSH 文本回读，一组完整数据只刷新一次界面。"""
         try:
-            # 解析 "Rate Limit: 666.0 deg/s"
-            if "Rate Limit:" in line:
-                limit = float(line.split(':')[1].strip().split()[0])
-                self.current_rate_limit = limit
-
-            # 解析 "Roll:  Kp=0.040, Ki=0.000, Kd=0.000"
-            elif "Roll:" in line:
-                parts = line.split(',')
-                kp = float(parts[0].split('=')[1])
-                ki = float(parts[1].split('=')[1])
-                kd = float(parts[2].split('=')[1])
-                self.current_pid_rate_roll = {'kp': kp, 'ki': ki, 'kd': kd}
-
-            elif "Pitch:" in line:
-                parts = line.split(',')
-                kp = float(parts[0].split('=')[1])
-                ki = float(parts[1].split('=')[1])
-                kd = float(parts[2].split('=')[1])
-                self.current_pid_rate_pitch = {'kp': kp, 'ki': ki, 'kd': kd}
-
-            elif "Yaw:" in line:
-                parts = line.split(',')
-                kp = float(parts[0].split('=')[1])
-                ki = float(parts[1].split('=')[1])
-                kd = float(parts[2].split('=')[1])
-                self.current_pid_rate_yaw = {'kp': kp, 'ki': ki, 'kd': kd}
-
-            # 更新显示
-            if hasattr(self, 'current_pid_rate_roll') and hasattr(self, 'current_pid_rate_pitch') and \
-               hasattr(self, 'current_pid_rate_yaw') and hasattr(self, 'current_rate_limit'):
-                params_text = f"当前参数:\nKp: {self.current_pid_rate_roll['kp']:.3f}, {self.current_pid_rate_pitch['kp']:.3f}, {self.current_pid_rate_yaw['kp']:.3f}\nKi: {self.current_pid_rate_roll['ki']:.3f}, {self.current_pid_rate_pitch['ki']:.3f}, {self.current_pid_rate_yaw['ki']:.3f}\nKd: {self.current_pid_rate_roll['kd']:.3f}, {self.current_pid_rate_pitch['kd']:.3f}, {self.current_pid_rate_yaw['kd']:.3f}\n上限: {self.current_rate_limit:.0f} deg/s"
-                self.current_params_label.config(text=params_text)
-                # 更新输入框
-                self.kp_roll.delete(0, tk.END)
-                self.kp_roll.insert(0, f"{self.current_pid_rate_roll['kp']:.2f}")
-                self.kp_pitch.delete(0, tk.END)
-                self.kp_pitch.insert(0, f"{self.current_pid_rate_pitch['kp']:.2f}")
-                self.kp_yaw.delete(0, tk.END)
-                self.kp_yaw.insert(0, f"{self.current_pid_rate_yaw['kp']:.2f}")
-                self.ki_roll.delete(0, tk.END)
-                self.ki_roll.insert(0, f"{self.current_pid_rate_roll['ki']:.2f}")
-                self.ki_pitch.delete(0, tk.END)
-                self.ki_pitch.insert(0, f"{self.current_pid_rate_pitch['ki']:.2f}")
-                self.ki_yaw.delete(0, tk.END)
-                self.ki_yaw.insert(0, f"{self.current_pid_rate_yaw['ki']:.2f}")
-                self.kd_roll.delete(0, tk.END)
-                self.kd_roll.insert(0, f"{self.current_pid_rate_roll['kd']:.2f}")
-                self.kd_pitch.delete(0, tk.END)
-                self.kd_pitch.insert(0, f"{self.current_pid_rate_pitch['kd']:.2f}")
-                self.kd_yaw.delete(0, tk.END)
-                self.kd_yaw.insert(0, f"{self.current_pid_rate_yaw['kd']:.2f}")
-                self.rate_limit.delete(0, tk.END)
-                self.rate_limit.insert(0, f"{int(self.current_rate_limit)}")
-
-        except Exception as e:
-            pass  # 解析失败忽略
-    # ======================================================================
+            key, _, text = line.partition(':')
+            key = key.strip()
+            if key == 'Rate Limit':
+                values = float(text.split()[0])
+            elif key in ('Roll', 'Pitch', 'Yaw'):
+                fields = dict(pair.strip().split('=', 1) for pair in text.split(','))
+                values = tuple(float(fields[k]) for k in ('Kp', 'Ki', 'Kd'))
+            else:
+                return False
+        except (IndexError, ValueError, KeyError):
+            return False
+        if key in self._pid_lines:
+            self._pid_lines.clear()
+        self._pid_lines[key] = values
+        if len(self._pid_lines) == 4:
+            axes = ('Roll', 'Pitch', 'Yaw')
+            gains = [self._pid_lines[axis][k] for k in range(3) for axis in axes]
+            self.root.after(0, self._update_pid_display, *gains, self._pid_lines['Rate Limit'])
+            self._pid_lines.clear()
+        return True
 
     def simulate_data_thread(self):
         """模拟ANO协议数据生成线程，无硬件时测试"""
@@ -1625,27 +1579,29 @@ class DroneGroundStation:
                     self.gyro_labels[i].config(text=f"{gyro_data[i]:.2f}")
 
                 # 更新气压计和温度数据
-                self.alt_label.config(text=f"{self.sensor_data['alt_bar']} cm")
-                self.temp_label.config(text=f"{self.sensor_data['temp']:.1f} °C")
+                bar_ok = self.sensor_data['bar_sta'] == 0
+                self.alt_label.config(text=f"{self.sensor_data['alt_bar']} cm" if bar_ok else '无效')
+                self.temp_label.config(text=f"{self.sensor_data['temp']:.1f} °C" if bar_ok else '无效')
 
                 # 更新GPS数据
                 fix_sta = self.gps_data['fix_sta']
-                fix_text = {0: "无定位", 1: "2D定位", 2: "3D定位"}.get(fix_sta, "未知")
+                position_ok = fix_sta in (2, 3, 4)
+                fix_text = GPS_FIX_LABELS.get(fix_sta, "未知")
                 self.gps_fix_label.config(text=fix_text)
                 self.gps_snum_label.config(text=str(self.gps_data['s_num']))
                 # 经纬度: 1e-7度转换为度
                 lat_deg = self.gps_data['lat'] / 1e7
                 lng_deg = self.gps_data['lng'] / 1e7
-                self.gps_lat_label.config(text=f"{lat_deg:.6f} °")
-                self.gps_lng_label.config(text=f"{lng_deg:.6f} °")
+                self.gps_lat_label.config(text=f"{lat_deg:.6f} °" if position_ok else "—")
+                self.gps_lng_label.config(text=f"{lng_deg:.6f} °" if position_ok else "—")
                 # GPS高度: mm转m
                 alt_m = self.gps_data['alt_gps'] / 1000.0
-                self.gps_alt_label.config(text=f"{alt_m:.1f} m")
+                self.gps_alt_label.config(text=f"{alt_m:.1f} m" if fix_sta in (3, 4) else "—")
                 # 速度: cm/s
                 n_spe = self.gps_data['n_spe']
                 e_spe = self.gps_data['e_spe']
                 d_spe = self.gps_data['d_spe']
-                self.gps_spd_label.config(text=f"N:{n_spe} E:{e_spe} D:{d_spe} cm/s")
+                self.gps_spd_label.config(text=f"N:{n_spe} E:{e_spe} D:{d_spe} cm/s" if position_ok else "—")
 
                 # 更新遥杆位置可视化（通道值范围 -1000 ~ 1000）
                 if len(self.rc_channels) >= 4:

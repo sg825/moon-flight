@@ -1,42 +1,15 @@
 #include "elrs.h"
-#include "ano_data.h"
-#include <rtdbg.h>
-#include <rtdevice.h>
-#include <rtthread.h>
+#include <string.h>
 
-/* 简单的最大/最小宏，避免依赖外部定义 */
-#ifndef MAX
-#define MAX(a, b) ((a) > (b) ? (a) : (b))
-#endif
+/* 420 kbaud, 8N1 最多约 42 字节/ms。一次轮询最多处理一个 DMA 缓冲区。 */
+#define ELRS_RX_BUFFER_SIZE 512U
+#define ELRS_POLL_MS 2U
+/* 8N1 每字节 10 位，按满线速计算 FIFO 可容纳约 12 ms 的数据。 */
+#define ELRS_MAX_POLL_GAP_MS (ELRS_RX_BUFFER_SIZE * 10000U / ELRS_UART_BAUDRATE)
+#define CRSF_FRAME_TIMEOUT_MS 20U
 
-#ifndef MIN
-#define MIN(a, b) ((a) < (b) ? (a) : (b))
-#endif
-
-// ELRS接收机实例与同步信号量
-elrsDev_t       g_elrs_receiver;
-static rt_sem_t elrs_sem = RT_NULL;
-
+elrsDev_t g_elrs_receiver;
 uint8_t rc_valid_threshold = 2;
-
-/************************ 私有函数声明 ************************/
-static rt_err_t elrs_uart_rx_ind(rt_device_t dev, rt_size_t size);
-static void     crsf_process_byte(elrsDev_t *dev, uint8_t ch);
-static void     elrs_scale_channels(elrsDev_t *dev);
-static void     elrs_update_thread_entry(void *parameter);
-
-/************************ 串口回调（中断中只释放信号量） ************************/
-/**
- * @brief 串口接收回调：中断中仅释放信号量，通知线程有数据到来
- */
-static rt_err_t elrs_uart_rx_ind(rt_device_t dev, rt_size_t size)
-{
-    if (elrs_sem && size)
-    {
-        rt_sem_release(elrs_sem);
-    }
-    return RT_EOK;
-}
 
 /* 计算 CRSF 帧校验和（从 frame[2] 开始，共 len 字节） */
 static uint8_t crsf_calc_checksum(const uint8_t *buf, uint16_t len)
@@ -59,167 +32,176 @@ static uint8_t crsf_calc_checksum(const uint8_t *buf, uint16_t len)
     }
     return crc;
 }
-
-/**
- * @brief CRSF 字节流解析状态机（简单版）
- * 每收到 1 个字节都调用一次，内部在接收完整、校验通过的通道帧后，直接更新通道数据。
- */
-static void crsf_process_byte(elrsDev_t *dev, uint8_t ch)
+/* 只有接收线程写通道。解包、缩放、CRC 和串口操作都在调度锁之外。 */
+static void publish_channels(elrsDev_t *dev, const elrsDev_t *sample)
 {
-    // 收到同步字节时，重置解析状态（处理重连后数据）
-    if (ch == CRSF_SYNC_BYTE)
-    {
-        dev->crsf_in_frame     = false;
-        dev->crsf_pos          = 0;
-        dev->crsf_expected_len = 0;
-    }
-
-    if (!dev->crsf_in_frame)
-    {
-        /* 还没进入帧状态，只接受同步字节 */
-        if (ch == CRSF_SYNC_BYTE)
-        {
-            dev->crsf_in_frame               = true;
-            dev->crsf_pos                    = 0;
-            dev->crsf_expected_len           = 0;
-            dev->crsf_frame[dev->crsf_pos++] = ch; // 保存同步字节
-        }
-        return;
-    }
-
-    /* 已经处于“正在接收一帧”的状态 */
-    if (dev->crsf_pos == 1)
-    {
-        /* 第二个字节：length 字段 */
-        dev->crsf_frame[dev->crsf_pos++] = ch;
-        dev->crsf_expected_len           = ch;
-
-        /* 基本合理性检查：长度不能超过本地缓存能力 */
-        if (dev->crsf_expected_len + 2 > CRSF_CHANNEL_FRAME_LENGTH)
-        {
-            /* 认为这帧无效，重新等待下一帧 */
-            dev->crsf_in_frame     = false;
-            dev->crsf_pos          = 0;
-            dev->crsf_expected_len = 0;
-        }
-        return;
-    }
-
-    /* 后续字节：类型 + payload + 校验 */
-    if (dev->crsf_pos < CRSF_CHANNEL_FRAME_LENGTH)
-    {
-        dev->crsf_frame[dev->crsf_pos++] = ch;
-    }
-
-    /* 判断一帧是否收完整：frame[0]=sync, frame[1]=len, 共 len+2 字节 */
-    if (dev->crsf_in_frame && dev->crsf_expected_len > 0 &&
-        dev->crsf_pos >= (uint8_t)(dev->crsf_expected_len + 2))
-    {
-
-        uint8_t *frame      = dev->crsf_frame;
-        uint8_t  frame_len  = dev->crsf_expected_len;
-        uint8_t  frame_type = frame[2];
-
-        /* 只处理通道数据帧，且长度必须匹配预期 */
-        if (frame_type == CRSF_FRAME_TYPE_CHANNELS &&
-            frame_len == (CRSF_CHANNEL_FRAME_LENGTH - 2))
-        {
-
-            /* 校验和：从 frame[2] 开始，长度 = frame_len-1（含类型和 payload，不含最后 1 字节校验和） */
-            uint8_t calc = crsf_calc_checksum(&frame[2], frame_len - 1);
-            uint8_t recv = frame[2 + frame_len - 1];
-
-            if (calc == recv)
-            {
-                /* 解析 16 通道，每通道 11bit，按 CRSF 标准打包 */
-                uint64_t bitBuffer    = 0;
-                uint8_t  bitsInBuffer = 0;
-                int      byteIndex    = 3;
-
-                for (int i = 0; i < ELRS_CHANNEL_COUNT; i++)
-                {
-                    while (bitsInBuffer < 11)
-                    {
-                        // 从payload中读取字节
-                        bitBuffer |= ((uint64_t)frame[byteIndex++] << bitsInBuffer);
-                        bitsInBuffer += 8;
-                    }
-                    dev->raw_channels[i] = bitBuffer & 0x07FF; // 取低11位作为通道值
-                    bitBuffer >>= 11;
-                    bitsInBuffer -= 11;
-                }
-
-                dev->last_update_time = rt_tick_get_millisecond();
-                dev->is_connected     = true;
-                elrs_scale_channels(dev);
-            }
-        }
-
-        /* 无论成功与否，当前帧结束，重新等待下一帧 */
-        dev->crsf_in_frame     = false;
-        dev->crsf_pos          = 0;
-        dev->crsf_expected_len = 0;
-    }
+    rt_enter_critical();
+    memcpy(dev->raw_channels, sample->raw_channels, sizeof(dev->raw_channels));
+    memcpy(dev->scaled_channels, sample->scaled_channels, sizeof(dev->scaled_channels));
+    dev->ch1_roll     = sample->scaled_channels[0];
+    dev->ch2_pitch    = sample->scaled_channels[1];
+    dev->ch3_throttle = sample->scaled_channels[2];
+    dev->ch4_yaw      = sample->scaled_channels[3];
+    dev->ch5_arm      = sample->scaled_channels[4];
+    dev->ch6_aux2     = sample->scaled_channels[5];
+    dev->ch7_mode     = sample->scaled_channels[6];
+    dev->ch8_aux4     = sample->scaled_channels[7];
+    dev->last_update_time = sample->last_update_time;
+    dev->is_connected = sample->is_connected;
+    rt_exit_critical();
 }
 
-/************************ 通道值标准化 ************************/
-/**
- * @brief 将原始CRSF通道值转换为-1000~1000的标准化值
- * @param dev: ELRS设备结构体
- */
-static void elrs_scale_channels(elrsDev_t *dev)
+static void invalidate_receiver(elrsDev_t *dev)
 {
-    for (uint8_t ch = 0; ch < ELRS_CHANNEL_COUNT; ch++)
-    {
-        /* 限幅原始值，保证在协议定义范围内 */
-        uint16_t raw = dev->raw_channels[ch];
-        raw          = MAX(CRSF_CHANNEL_MIN, MIN(CRSF_CHANNEL_MAX, raw));
-
-        /* 线性转换为 -1000 ~ 1000，0 为中位 */
-        dev->scaled_channels[ch] =
-            (int16_t)(((float)(raw - CRSF_CHANNEL_MID) /
-                       (CRSF_CHANNEL_MAX - CRSF_CHANNEL_MID)) *
-                      ELRS_CHANNEL_SCALE_MAX);
-
-        if (dev->scaled_channels[ch] > -rc_valid_threshold && dev->scaled_channels[ch] < rc_valid_threshold)
-        {
-            dev->scaled_channels[ch] = 0;
-        }
-    }
-
-    /* 语义通道映射（按常见 RC 约定：CH1~4 为飞控主通道） */
-    dev->ch1_roll     = dev->scaled_channels[0]; // CH1
-    dev->ch2_pitch    = dev->scaled_channels[1]; // CH2
-    dev->ch3_throttle = dev->scaled_channels[2]; // CH3
-    dev->ch4_yaw      = dev->scaled_channels[3]; // CH4
-    dev->ch5_arm      = dev->scaled_channels[4]; // CH5
-    dev->ch6_aux2     = dev->scaled_channels[5]; // CH6
-    dev->ch7_mode     = dev->scaled_channels[6]; // CH7
-    dev->ch8_aux4     = dev->scaled_channels[7]; // CH8
+    elrsDev_t safe = {0};
+    for (int i = 0; i < ELRS_CHANNEL_COUNT; ++i)
+        safe.raw_channels[i] = CRSF_CHANNEL_MID;
+    safe.raw_channels[2] = safe.raw_channels[4] = CRSF_CHANNEL_MIN;
+    safe.scaled_channels[2] = safe.scaled_channels[4] = ELRS_CHANNEL_SCALE_MIN;
+    safe.last_update_time = dev->last_update_time;
+    publish_channels(dev, &safe);
 }
 
-/************************ 核心功能函数 ************************/
-/**
- * @brief ELRS接收机初始化
- * @param dev: ELRS设备结构体
- * @return TRUE-初始化成功，FALSE-失败
- */
-static bool elrs_receiver_init(elrsDev_t *dev)
+bool rx_get_snapshot(elrsDev_t *out)
 {
-    if (dev == NULL)
+    if (!out || out == &g_elrs_receiver)
         return false;
 
-    // 初始化 CRSF 断帧/解析状态
-    rt_memset(dev->crsf_frame, 0, sizeof(dev->crsf_frame));
-    dev->crsf_pos          = 0;
-    dev->crsf_expected_len = 0;
-    dev->crsf_in_frame     = false;
+    rt_enter_critical();
+    *out = g_elrs_receiver;
+    rt_exit_critical();
 
-    // 初始化通道数据
-    rt_memset(dev->raw_channels, 0, sizeof(dev->raw_channels));
-    rt_memset(dev->scaled_channels, 0, sizeof(dev->scaled_channels));
+    /* 即使接收线程被延迟，控制线程也会独立检查帧龄。 */
+    if (!out->is_connected ||
+        (uint32_t)(rt_tick_get_millisecond() - out->last_update_time) >= ELRS_TIMEOUT_MS)
+    {
+        invalidate_receiver(out);
+        return false;
+    }
+    return true;
+}
+
+static void decode_channels(elrsDev_t *dev, uint32_t now)
+{
+    elrsDev_t sample = {0};
+    uint32_t bits = 0;
+    unsigned available = 0;
+    const uint8_t *payload = dev->crsf_frame + 3;
+    for (int i = 0; i < ELRS_CHANNEL_COUNT; ++i)
+    {
+        while (available < 11)
+        {
+            bits |= (uint32_t)*payload++ << available;
+            available += 8;
+        }
+        int raw = bits & 0x7FFU;
+        bits >>= 11;
+        available -= 11;
+        sample.raw_channels[i] = (uint16_t)raw;
+        if (raw < CRSF_CHANNEL_MIN)
+            raw = CRSF_CHANNEL_MIN;
+        if (raw > CRSF_CHANNEL_MAX)
+            raw = CRSF_CHANNEL_MAX;
+        int delta = raw - CRSF_CHANNEL_MID;
+        int range = delta < 0 ? CRSF_CHANNEL_MID - CRSF_CHANNEL_MIN
+                              : CRSF_CHANNEL_MAX - CRSF_CHANNEL_MID;
+        int scaled = delta * ELRS_CHANNEL_SCALE_MAX / range;
+        sample.scaled_channels[i] =
+            (int16_t)(scaled > -rc_valid_threshold && scaled < rc_valid_threshold ? 0 : scaled);
+    }
+    sample.last_update_time = now;
+    sample.is_connected = true;
+    publish_channels(dev, &sample);
+}
+
+/* 只有头部或校验错误才查找下一个候选头，载荷和 CRC 中的 C8 也是合法数据。
+ * 保留最长的候选前缀，允许丢字节的残帧后紧接完整帧。 */
+static bool crsf_process_byte(elrsDev_t *dev, uint8_t ch, uint32_t now)
+{
+    uint8_t *frame = dev->crsf_frame;
+    if (dev->crsf_pos == 0 && ch != CRSF_SYNC_BYTE)
+        return false;
+    dev->crsf_last_byte_ms = now;
+    frame[dev->crsf_pos++] = ch;
+    while (dev->crsf_pos)
+    {
+        if (frame[0] == CRSF_SYNC_BYTE &&
+            (dev->crsf_pos < 2 || frame[1] == CRSF_CHANNEL_FRAME_LENGTH - 2) &&
+            (dev->crsf_pos < 3 || frame[2] == CRSF_FRAME_TYPE_CHANNELS))
+        {
+            if (dev->crsf_pos < CRSF_CHANNEL_FRAME_LENGTH)
+                return false;
+            if (crsf_calc_checksum(frame + 2, CRSF_CHANNEL_FRAME_LENGTH - 3) ==
+                frame[CRSF_CHANNEL_FRAME_LENGTH - 1])
+            {
+                dev->crsf_pos = 0;
+                decode_channels(dev, now);
+                return true;
+            }
+        }
+        uint8_t skip = 1;
+        while (skip < dev->crsf_pos && frame[skip] != CRSF_SYNC_BYTE)
+            ++skip;
+        dev->crsf_pos -= skip;
+        if (dev->crsf_pos)
+            memmove(frame, frame + skip, dev->crsf_pos);
+    }
+    return false;
+}
+
+static bool elrs_read_channels(elrsDev_t *dev)
+{
+    if (!dev || !dev->uart_dev)
+        return false;
+
+    uint32_t now = rt_tick_get_millisecond();
+    /* 轮询超出 FIFO 时间预算时，丢弃积压及残帧。旧数据不能用当前时刻
+     * 重新计时，失联保护始终基于最后一帧正常接收时间。 */
+    bool discard = (uint32_t)(now - dev->last_poll_ms) >= ELRS_MAX_POLL_GAP_MS;
+    dev->last_poll_ms = now;
+    if (discard || (uint32_t)(now - dev->crsf_last_byte_ms) >= CRSF_FRAME_TIMEOUT_MS)
+        dev->crsf_pos = 0;
+
+    bool received = false;
+    uint8_t buffer[128];
+    for (unsigned i = 0; i < ELRS_RX_BUFFER_SIZE / sizeof(buffer); ++i)
+    {
+        rt_ssize_t n = rt_device_read(dev->uart_dev, 0, buffer, sizeof(buffer));
+        if (n < 0 || n > (rt_ssize_t)sizeof(buffer))
+        {
+            dev->crsf_pos = 0;
+            invalidate_receiver(dev);
+            return false;
+        }
+        if (!discard)
+        {
+            for (rt_ssize_t j = 0; j < n; ++j)
+                if (crsf_process_byte(dev, buffer[j], now))
+                    received = true;
+        }
+        if (n < (rt_ssize_t)sizeof(buffer))
+            break;
+    }
+    if (dev->is_connected && (uint32_t)(now - dev->last_update_time) >= ELRS_TIMEOUT_MS)
+        invalidate_receiver(dev);
+    return received;
+}
+
+static void elrs_update_thread_entry(void *parameter)
+{
+    elrsDev_t *dev = (elrsDev_t *)parameter;
+    while (1)
+    {
+        elrs_read_channels(dev);
+        rt_thread_mdelay(ELRS_POLL_MS);
+    }
+}
+
+static bool elrs_receiver_init(elrsDev_t *dev)
+{
+    dev->crsf_pos = 0;
     dev->last_update_time = 0;
-    dev->is_connected     = false;
+    invalidate_receiver(dev);
 
     // 绑定并配置 RT-Thread 串口设备
     dev->uart_dev = rt_device_find(ELRS_UART_DEVICE_NAME);
@@ -233,6 +215,7 @@ static bool elrs_receiver_init(elrsDev_t *dev)
     config.baud_rate               = ELRS_UART_BAUDRATE;
     config.data_bits               = DATA_BITS_8;
     config.stop_bits               = STOP_BITS_1;
+    config.bufsz                   = ELRS_RX_BUFFER_SIZE;
     config.parity                  = PARITY_NONE;
 
     if (rt_device_control(dev->uart_dev, RT_DEVICE_CTRL_CONFIG, &config) != RT_EOK)
@@ -246,122 +229,30 @@ static bool elrs_receiver_init(elrsDev_t *dev)
         rt_kprintf("ELRS: uart open failed!\n");
         return false;
     }
-
-    // rt_device_set_rx_indicate(dev->uart_dev, elrs_uart_rx_ind);
-    // rt_thread_mdelay(50);
-
-    // 创建信号量和处理线程
-    if (elrs_sem == RT_NULL)
+    dev->last_poll_ms = rt_tick_get_millisecond();
+    rt_thread_t thread = rt_thread_create("elrs", elrs_update_thread_entry, dev, 2048, 12, 10);
+    if (!thread || rt_thread_startup(thread) != RT_EOK)
     {
-        elrs_sem = rt_sem_create("elrs_sem", 0, RT_IPC_FLAG_PRIO);
-        if (elrs_sem == RT_NULL)
-        {
-            rt_kprintf("ELRS: sem create failed!\n");
-            return false;
-        }
-    }
-
-    rt_thread_t elrs_thread = rt_thread_create("elrs", elrs_update_thread_entry, RT_NULL, 1024, 12, 10);
-    if (elrs_thread == RT_NULL)
-    {
-        rt_kprintf("ELRS: thread create failed!\n");
+        if (thread)
+            rt_thread_delete(thread);
+        rt_device_close(dev->uart_dev);
+        dev->uart_dev = RT_NULL;
+        rt_kprintf("ELRS: thread startup failed!\n");
         return false;
     }
-    rt_thread_startup(elrs_thread);
-
-    rt_kprintf("ELRS receiver init success on %s, baud=%d\n",
-               ELRS_UART_DEVICE_NAME, ELRS_UART_BAUDRATE);
     return true;
 }
 
-/**
- * @brief 读取ELRS通道数据
- * @param dev: ELRS设备结构体
- * @return TRUE-读取成功，FALSE-失败（超时/未连接）
- */
-static bool elrs_read_channels(elrsDev_t *dev)
-{
-    if (dev == NULL)
-        return false;
-
-    /* DMA模式批量读取，提高效率 */
-    uint8_t   buf[64];
-    rt_size_t count = rt_device_read(dev->uart_dev, 0, buf, sizeof(buf));
-
-    bool has_data = false;
-    for (rt_size_t i = 0; i < count; i++)
-    {
-        has_data = true;
-        crsf_process_byte(dev, buf[i]);
-    }
-
-    // 检查连接超时（500ms 无更新则判定为断开）
-    if (rt_tick_get_millisecond() - dev->last_update_time > 500)
-    {
-        dev->is_connected = false;
-        return false;
-    }
-
-    return has_data;
-}
-
-/************************ 对外接口 ************************/
-/**
- * @brief 初始化ELRS接收机
- * @param dev: ELRS设备结构体
- * @return true-成功, false-失败
- */
 bool elrs_init(elrsDev_t *dev)
 {
-    if (dev == NULL)
+    if (!dev)
         return false;
-
-    // 绑定函数指针
-    dev->init          = elrs_receiver_init;
+    dev->init = elrs_receiver_init;
     dev->read_channels = elrs_read_channels;
-
-    // 执行初始化
-    if (!(dev->init(dev)))
-    {
-        rt_kprintf("ELRS receiver initialization failed!\n");
-        return false;
-    }
-
-    return true;
-}
-
-/**
- * @brief ELRS 数据处理线程：等待信号量 -> 从串口读取 -> 断帧 -> 解析
- * 流程与 uart1_test_interrupt 一致：中断只通知，线程中完成读取和解析
- */
-static void elrs_update_thread_entry(void *parameter)
-{
-
-    while (1)
-    {
-        // rt_sem_take(elrs_sem, RT_WAITING_FOREVER);
-        // 持续读取直到缓冲区空，避免数据积压
-        g_elrs_receiver.read_channels(&g_elrs_receiver);
-        rt_thread_mdelay(5);
-    }
+    return dev->init(dev);
 }
 
 bool rx_init(void)
 {
     return elrs_init(&g_elrs_receiver);
 }
-
-void rx_arm_cmd(int argc, char *argv[])
-{
-    if (argc != 2)
-        return;
-    if (rt_strcmp(argv[1], "arm") == 0)
-    {
-        g_elrs_receiver.ch5_arm = 1000;
-    }
-    else if (rt_strcmp(argv[1], "disarm") == 0)
-    {
-        g_elrs_receiver.ch5_arm = -1000;
-    }
-}
-MSH_CMD_EXPORT(rx_arm_cmd, arm / disarm)

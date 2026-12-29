@@ -19,6 +19,23 @@
 #define DBG_LVL    DBG_INFO
 #include <rtdbg.h>
 
+#ifdef MOON_IO_ERROR_COUNTERS
+#include <rthw.h>
+volatile rt_uint32_t moon_spi_error_count;
+
+/* A failed IMU transfer must return to the controller before any UART I/O.
+ * The counter is shared by SPI1 and SPI2, which have independent locks. */
+static void spi_count_bus_error(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    ++moon_spi_error_count;
+    rt_hw_interrupt_enable(level);
+}
+#define SPI_BUS_ERROR(...) spi_count_bus_error()
+#else
+#define SPI_BUS_ERROR(...) LOG_E(__VA_ARGS__)
+#endif
+
 #ifdef RT_USING_DM
 #include "dev_spi_dm.h"
 #endif
@@ -147,7 +164,7 @@ rt_err_t rt_spi_bus_configure(struct rt_spi_device *device)
                 if (result != RT_EOK)
                 {
                     /* configure SPI bus failed */
-                    LOG_E("SPI device %s configuration failed", device->parent.parent.name);
+                    SPI_BUS_ERROR("SPI device %s configuration failed", device->parent.parent.name);
                 }
             }
             else
@@ -240,7 +257,7 @@ rt_err_t rt_spi_send_then_send(struct rt_spi_device *device,
             else
             {
                 /* configure SPI bus failed */
-                LOG_E("SPI device %s configuration failed", device->parent.parent.name);
+                SPI_BUS_ERROR("SPI device %s configuration failed", device->parent.parent.name);
                 goto __exit;
             }
         }
@@ -256,7 +273,7 @@ rt_err_t rt_spi_send_then_send(struct rt_spi_device *device,
         result = device->bus->ops->xfer(device, &message);
         if (result < 0)
         {
-            LOG_E("SPI device %s transfer failed", device->parent.parent.name);
+            SPI_BUS_ERROR("SPI device %s transfer failed", device->parent.parent.name);
             goto __exit;
         }
 
@@ -271,7 +288,7 @@ rt_err_t rt_spi_send_then_send(struct rt_spi_device *device,
         result = device->bus->ops->xfer(device, &message);
         if (result < 0)
         {
-            LOG_E("SPI device %s transfer failed", device->parent.parent.name);
+            SPI_BUS_ERROR("SPI device %s transfer failed", device->parent.parent.name);
             goto __exit;
         }
 
@@ -315,7 +332,7 @@ rt_err_t rt_spi_send_then_recv(struct rt_spi_device *device,
             else
             {
                 /* configure SPI bus failed */
-                LOG_E("SPI device %s configuration failed", device->parent.parent.name);
+                SPI_BUS_ERROR("SPI device %s configuration failed", device->parent.parent.name);
                 goto __exit;
             }
         }
@@ -331,7 +348,7 @@ rt_err_t rt_spi_send_then_recv(struct rt_spi_device *device,
         result = device->bus->ops->xfer(device, &message);
         if (result < 0)
         {
-            LOG_E("SPI device %s transfer failed", device->parent.parent.name);
+            SPI_BUS_ERROR("SPI device %s transfer failed", device->parent.parent.name);
             goto __exit;
         }
 
@@ -346,7 +363,7 @@ rt_err_t rt_spi_send_then_recv(struct rt_spi_device *device,
         result = device->bus->ops->xfer(device, &message);
         if (result < 0)
         {
-            LOG_E("SPI device %s transfer failed", device->parent.parent.name);
+            SPI_BUS_ERROR("SPI device %s transfer failed", device->parent.parent.name);
             goto __exit;
         }
 
@@ -389,7 +406,7 @@ rt_ssize_t rt_spi_transfer(struct rt_spi_device *device,
             else
             {
                 /* configure SPI bus failed */
-                LOG_E("SPI device %s configuration failed", device->parent.parent.name);
+                SPI_BUS_ERROR("SPI device %s configuration failed", device->parent.parent.name);
                 goto __exit;
             }
         }
@@ -406,7 +423,7 @@ rt_ssize_t rt_spi_transfer(struct rt_spi_device *device,
         result = device->bus->ops->xfer(device, &message);
         if (result < 0)
         {
-            LOG_E("SPI device %s transfer failed", device->parent.parent.name);
+            SPI_BUS_ERROR("SPI device %s transfer failed", device->parent.parent.name);
             goto __exit;
         }
     }

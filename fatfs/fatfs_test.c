@@ -1,3 +1,4 @@
+#ifdef MOON_SD_BENCH
 /**
  * @file fatfs_test.c
  * @brief FatFS 测试代码
@@ -42,22 +43,7 @@ int fatfs_test(void)
     {
         LOG_E("f_mount failed: %d", res);
 
-        /* 🔴 自动格式化 */
-        if (res == FR_NO_FILESYSTEM)
-        {
-            LOG_W("Formatting SD card to FAT32...");
-            MKFS_PARM mkfs_opt = {0};
-            mkfs_opt.fmt       = FM_ANY | FM_SFD;
-            res                = f_mkfs("", &mkfs_opt, 0, 4096);
-            if (res == FR_OK)
-            {
-                LOG_I("Format done! Remounting...");
-                res = f_mount(&FatFS, "", 1);
-            }
-        }
-
-        if (res != FR_OK)
-            return -1;
+        return -1;
     }
     LOG_I("f_mount success");
 
@@ -66,8 +52,10 @@ int fatfs_test(void)
     if (res == FR_OK)
     {
         /* 文件已存在，读取测试 */
-        f_read(&fil, read_buf, sizeof(read_buf), &bw);
+        res = f_read(&fil, read_buf, sizeof(read_buf)-1, &bw);
+        read_buf[bw] = 0;
         f_close(&fil);
+        if (res != FR_OK) return -1;
         LOG_I("Read existing file: %s", read_buf);
         return 0;
     }
@@ -78,7 +66,7 @@ int fatfs_test(void)
     }
 
     /* 3. 文件不存在，创建并写入 */
-    res = f_open(&fil, "test.txt", FA_CREATE_ALWAYS | FA_WRITE);
+    res = f_open(&fil, "test.txt", FA_CREATE_NEW | FA_WRITE);
     if (res != FR_OK)
     {
         LOG_E("f_open for write failed: %d", res);
@@ -87,7 +75,7 @@ int fatfs_test(void)
 
     /* 4. 写入数据 */
     res = f_write(&fil, write_buf, strlen((char *)write_buf), &bw);
-    if (res != FR_OK)
+    if (res != FR_OK || bw != strlen((char *)write_buf))
     {
         LOG_E("f_write failed: %d", res);
         f_close(&fil);
@@ -122,3 +110,4 @@ int fatfs_test(void)
 /* 自动初始化，在系统启动后执行 */
 // INIT_APP_EXPORT(fatfs_test);
 MSH_CMD_EXPORT(fatfs_test, FatFS SD card test);
+#endif

@@ -8,4 +8,7 @@
  */
 void position_sensor_init(void);
 
+/* 单位 m，气压高度以 101325 Pa 为基准。任一数据无效或过期时返回 false 并清零输出。 */
+bool position_get_snapshot(float *north, float *east, float *alt);
+
 #endif /* _POSITION_INIT_H_ */

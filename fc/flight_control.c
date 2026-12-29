@@ -1,72 +1,44 @@
 #include "flight_control.h"
-#include "at32f435_437_wk_config.h"
-#include "bmp280.h"
-#include "dshot600.h"
-#include "elrs.h"
-#include "imu.h"
-#include "position_ekf.h"
 #include <math.h>
-#include <rtthread.h>
 #include <string.h>
 
-// 外部全局变量
-extern baroDev_t      g_bmp280_baro;
-extern position_ekf_t g_position_ekf;
-
-rt_sem_t control_sem;
-// 全局飞行控制实例
 flight_control_t g_flight_control;
-// 全局位置EKF实例
-position_ekf_t g_position_ekf;
+float rate_limit_max = 360.0f;
+#define THROTTLE_MIN 0.15f
+#define THROTTLE_MAX 1.0f
+#define MAX_ANGLE 45.0f
 
-// 外环分频计数器
-static uint8_t angle_update_cnt = 0; // 姿态环分频（1kHz）
-static uint8_t pos_update_cnt   = 0; // 位置环分频（250Hz）
+// 限幅
+static float constrain(float value, float min_val, float max_val)
+{
+    if (value > max_val)
+        return max_val;
+    if (value < min_val)
+        return min_val;
+    return value;
+}
 
-static void flight_control_thread_entry(void *parameter);
-
-// ==================== 常量 ====================
-// #define MAX_ANGLE    45.0f // Angle模式最大角度 (deg)
-#define THROTTLE_MIN 0.15f // 最小油门
-#define THROTTLE_MAX 1.0f  // 最大油门
-#define PID_SEND_DIV 2     // PID参数分频（每2次发送一次，即4Hz）
-// 可调的角速度上限
-float   rate_limit_max  = 360.0f;
-float   roll_threshold  = 0.004f;
-float   pitch_threshold = 0.004f;
-float   yaw_threshold   = 0.004f;
-uint8_t MAX_ANGLE       = 45;
-
-// ==================== 工具函数 ====================
-
-// PID计算
+// 条件积分抗饱和，切换模式后首次采样不产生微分尖峰。
 static float pid_calculate(pid_controller_t *pid, float target, float current, float dt)
 {
-    // 计算误差
-    float error = target - current;
-
-    // 积分项
-    pid->sum += error * dt;
-
-    // 微分项
-    float derivative = (error - pid->prev) / dt;
-    pid->prev        = error;
-
-    // PID输出
-    pid->output = pid->kp * error + pid->ki * pid->sum + pid->kd * derivative;
-
-    // 输出限幅
-    if (pid->output > pid->limit)
-        pid->output = pid->limit;
-    if (pid->output < -pid->limit)
-        pid->output = -pid->limit;
-
+    const float error = target - current;
+    const float derivative = pid->has_prev ? (error - pid->prev) / dt : 0.0f;
+    const float next = pid->ki == 0 ? 0 : pid->sum + error * dt;
+    const float raw = pid->kp * error + pid->ki * next + pid->kd * derivative;
+    if (!isfinite(raw) || !isfinite(next))
+        return NAN;
+    if (fabsf(raw) <= pid->limit || raw * error < 0)
+        pid->sum = next;
+    pid->prev = error;
+    pid->has_prev = true;
+    pid->output = constrain(raw, -pid->limit, pid->limit);
     return pid->output;
 }
 
 // PID重置
 static void pid_reset(pid_controller_t *pid)
 {
+    pid->has_prev = false;
     pid->sum    = 0.0f;
     pid->prev   = 0.0f;
     pid->output = 0.0f;
@@ -81,18 +53,6 @@ static void pid_init(pid_controller_t *pid, float kp, float ki, float kd, float 
     pid->limit = limit;
     pid_reset(pid);
 }
-
-// 限幅
-static float constrain(float value, float min_val, float max_val)
-{
-    if (value > max_val)
-        return max_val;
-    if (value < min_val)
-        return min_val;
-    return value;
-}
-
-// ==================== API实现 ====================
 
 void flight_control_init(flight_control_t *fc)
 {
@@ -114,61 +74,130 @@ void flight_control_init(flight_control_t *fc)
     pid_init(&fc->pid_rate_pitch, 0.0017f, 0.0f, 0.0f, rate_limit_max);
     pid_init(&fc->pid_rate_yaw, 0.0025f, 0.00000f, 0.0000000f, rate_limit_max);
 
-    // 位置环
-    pid_init(&fc->pid_pos_n, 0.0f, 0.0f, 0.0f, 0.0);
-    pid_init(&fc->pid_pos_e, 0.0f, 0.0f, 0.0f, 0.0);
-    pid_init(&fc->pid_alt, 1.0f, 0.0f, 0.0f, 0.3);
+    // 水平误差转为机体角度修正，增益和角度上限需在实际机型上验证。
+    pid_init(&fc->pid_pos_n, 1.0f, 0, 0, 5.0f);
+    pid_init(&fc->pid_pos_e, 1.0f, 0, 0, 5.0f);
+    pid_init(&fc->pid_alt, 1.0f, 0, 0, 0.3f);
+}
 
-    // 电机输出初始化
-    for (int i = 0; i < 4; i++)
+static void reset_loops(flight_control_t *fc)
+{
+    pid_reset(&fc->pid_angle_roll);
+    pid_reset(&fc->pid_angle_pitch);
+    pid_reset(&fc->pid_angle_yaw);
+    pid_reset(&fc->pid_rate_roll);
+    pid_reset(&fc->pid_rate_pitch);
+    pid_reset(&fc->pid_rate_yaw);
+    pid_reset(&fc->pid_alt);
+    pid_reset(&fc->pid_pos_n);
+    pid_reset(&fc->pid_pos_e);
+    fc->altitude_compensation = fc->roll_trim = fc->pitch_trim = 0;
+    fc->angle_div = fc->position_div = 0;
+    fc->desired_rate_roll = fc->desired_rate_pitch = fc->desired_rate_yaw = 0;
+}
+
+void flight_control_inhibit(flight_control_t *fc)
+{
+    if (fc->armed)
+        reset_loops(fc);
+    fc->armed = fc->arm_permitted = false;
+    fc->mode = FLIGHT_MODE_ACRO;
+    fc->rc_throttle = 0;
+    memset(fc->motor, 0, sizeof(fc->motor));
+}
+
+static bool hold_ready(const flight_control_t *fc)
+{
+    return fc->ekf_ready && fc->heading_valid && isfinite(fc->heading_deg)
+        && isfinite(fc->pos_n) && isfinite(fc->pos_e) && isfinite(fc->pos_alt);
+}
+
+void flight_control_set_mode(flight_control_t *fc, flight_mode_t mode)
+{
+    if ((unsigned)mode >= FLIGHT_MODE_MAX)
+        return;
+    if (mode == FLIGHT_MODE_HOLD)
     {
-        fc->motor[i] = 0.0f;
+        if (!fc->armed || !hold_ready(fc) || fc->hold_inhibited)
+        {
+            fc->hold_inhibited = true;
+            mode = FLIGHT_MODE_ANGLE;
+        }
     }
+    else
+        fc->hold_inhibited = false;
+    if (mode == fc->mode)
+        return;
+    fc->prev_mode = fc->mode;
+    fc->mode = mode;
+    reset_loops(fc);
+    if (mode == FLIGHT_MODE_HOLD)
+    {
+        fc->desired_pos_n = fc->pos_n;
+        fc->desired_pos_e = fc->pos_e;
+        fc->desired_alt = fc->pos_alt;
+    }
+}
 
-    control_sem = rt_sem_create("control_sem", 0, RT_IPC_FLAG_PRIO);
-
-    // 初始化控制线程
-    // 创建飞行控制线程
-    rt_thread_t ctrl_thread = rt_thread_create("flight_ctrl",
-                                               flight_control_thread_entry,
-                                               RT_NULL,
-                                               2048,
-                                               11,
-                                               10);
-    if (ctrl_thread != RT_NULL)
-        rt_thread_startup(ctrl_thread);
-
-    rt_kprintf("[FC] Flight control initialized\n");
+void flight_control_switches(flight_control_t *fc, bool valid, int16_t arm, int16_t mode)
+{
+    if (!valid || arm <= 500)
+    {
+        flight_control_inhibit(fc);
+        fc->arm_permitted = valid && arm < -500;
+        return;
+    }
+    if (!fc->armed)
+    {
+        // 高油门拨开关时消耗本次解锁请求，随后降低油门不能自行启动。
+        if (!fc->arm_permitted || !(fc->rc_throttle >= 0 && fc->rc_throttle <= 0.025f)
+            || mode > 500)
+        {
+            flight_control_inhibit(fc);
+            return;
+        }
+        fc->arm_permitted = false;
+        fc->armed = true;
+        reset_loops(fc);
+    }
+    flight_control_set_mode(fc, mode < -500 ? FLIGHT_MODE_ACRO :
+                                mode > 500 ? FLIGHT_MODE_HOLD : FLIGHT_MODE_ANGLE);
 }
 
 void flight_control_update(flight_control_t *fc)
 {
-    // 未解锁时只更新期望值，不计算PID
     if (!fc->armed)
     {
-        for (int i = 0; i < 4; i++)
-        {
-            fc->motor[i] = 0.0f;
-        }
+        memset(fc->motor, 0, sizeof(fc->motor));
         return;
     }
+    if (!isfinite(fc->actual_roll) || !isfinite(fc->actual_pitch) || !isfinite(fc->actual_yaw)
+        || !isfinite(fc->gyro_roll) || !isfinite(fc->gyro_pitch) || !isfinite(fc->gyro_yaw)
+        || !isfinite(fc->rc_throttle) || !isfinite(fc->rc_roll)
+        || !isfinite(fc->rc_pitch) || !isfinite(fc->rc_yaw)
+        || (unsigned)fc->mode >= FLIGHT_MODE_MAX)
+    {
+        flight_control_inhibit(fc);
+        return;
+    }
+    if (fc->mode == FLIGHT_MODE_HOLD && !hold_ready(fc))
+        flight_control_set_mode(fc, FLIGHT_MODE_HOLD); // 退出并锁存，直至模式开关复位
 
-    float dt       = 0.00025f; // 4kHz = 0.00025s
-    float dt_angle = 0.001f;   // 1kHz = 0.001s
-    float dt_pos   = 0.004f;   // 250Hz = 0.004s
-
-    // 姿态环分频：每4次执行1次（1kHz）
-    angle_update_cnt++;
-    if (angle_update_cnt >= 4)
-        angle_update_cnt = 0;
-    bool angle_update = (angle_update_cnt == 0);
-
-    // 位置环分频：每16次执行1次（250Hz）
-    pos_update_cnt++;
-    if (pos_update_cnt >= 16)
-        pos_update_cnt = 0;
-    bool pos_update = (pos_update_cnt == 0);
-
+    const float dt = 0.00025f, dt_angle = 0.001f, dt_pos = 0.004f;
+    bool angle_update = fc->angle_div == 0;
+    bool pos_update = fc->position_div == 0;
+    fc->angle_div = (fc->angle_div + 1) % 4;
+    fc->position_div = (fc->position_div + 1) % 16;
+    if (fc->mode == FLIGHT_MODE_HOLD && pos_update)
+    {
+        const float n = pid_calculate(&fc->pid_pos_n, fc->desired_pos_n, fc->pos_n, dt_pos);
+        const float e = pid_calculate(&fc->pid_pos_e, fc->desired_pos_e, fc->pos_e, dt_pos);
+        const float yaw = fc->heading_deg * 0.01745329252f;
+        const float c = cosf(yaw), s = sinf(yaw);
+        fc->roll_trim = e*c - n*s;
+        fc->pitch_trim = -(n*c + e*s);
+        fc->altitude_compensation = pid_calculate(&fc->pid_alt, fc->desired_alt, fc->pos_alt, dt_pos);
+    }
     // 根据模式处理
     switch (fc->mode)
     {
@@ -186,9 +215,8 @@ void flight_control_update(flight_control_t *fc)
         if (angle_update)
         {
             // 角度限幅
-            // 加负号是为了使角度与遥控器输入方向一致
-            float cmd_roll  = constrain(fc->rc_roll, -1.0f, 1.0f) * MAX_ANGLE;
-            float cmd_pitch = constrain(fc->rc_pitch, -1.0f, 1.0f) * MAX_ANGLE;
+            float cmd_roll  = constrain(fc->rc_roll * MAX_ANGLE + fc->roll_trim, -MAX_ANGLE, MAX_ANGLE);
+            float cmd_pitch = constrain(fc->rc_pitch * MAX_ANGLE + fc->pitch_trim, -MAX_ANGLE, MAX_ANGLE);
 
             // 角度环PID（目标角度 -> 期望角速度）
             fc->desired_rate_roll  = pid_calculate(&fc->pid_angle_roll, cmd_roll, fc->actual_roll, dt_angle);
@@ -198,24 +226,6 @@ void flight_control_update(flight_control_t *fc)
         }
     }
     break;
-    }
-
-    // GPS Hold模式：添加位置环（每16次执行1次，250Hz）
-    if (fc->mode == FLIGHT_MODE_HOLD && fc->ekf_ready && pos_update)
-    {
-        // 位置环PID（需要GPS就绪）
-        float pos_error_n = fc->desired_pos_n - fc->pos_n;
-        float pos_error_e = fc->desired_pos_e - fc->pos_e;
-
-        fc->desired_rate_roll += pid_calculate(&fc->pid_pos_n, 0, pos_error_n, dt_pos);
-        fc->desired_rate_pitch += pid_calculate(&fc->pid_pos_e, 0, pos_error_e, dt_pos);
-    }
-    // 高度环PID（气压定高）- Hold模式下始终启用，不依赖GPS
-    if (fc->mode == FLIGHT_MODE_HOLD && pos_update)
-    {
-        float alt_error           = fc->desired_alt - fc->pos_alt;
-        float alt_compensation    = pid_calculate(&fc->pid_alt, 0, alt_error, dt_pos);
-        fc->altitude_compensation = alt_compensation;
     }
 
     // 角速度环PID（期望角速度 -> 电机混合）
@@ -243,38 +253,14 @@ void flight_control_update(flight_control_t *fc)
     fc->motor[2] = throttle + pid_roll + pid_pitch + pid_yaw; // RL
     fc->motor[3] = throttle - pid_roll + pid_pitch - pid_yaw; // RR
 
-    // 电机输出限幅 (0-1)
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 4; ++i)
     {
-        fc->motor[i] = constrain(fc->motor[i], 0.0f, 1.0f);
-    }
-}
-
-void flight_control_set_mode(flight_control_t *fc, flight_mode_t mode)
-{
-    if (mode >= FLIGHT_MODE_MAX)
-        return;
-
-    fc->prev_mode = fc->mode;
-    fc->mode      = mode;
-
-    // 切换模式时重置PID
-    if (fc->mode != fc->prev_mode)
-    {
-        pid_reset(&fc->pid_angle_roll);
-        pid_reset(&fc->pid_angle_pitch);
-        pid_reset(&fc->pid_angle_yaw);
-        pid_reset(&fc->pid_rate_roll);
-        pid_reset(&fc->pid_rate_pitch);
-        pid_reset(&fc->pid_rate_yaw);
-        pid_reset(&fc->pid_alt);
-
-        // 进入Hold模式时，记录当前高度作为目标高度
-        if (fc->mode == FLIGHT_MODE_HOLD)
+        if (!isfinite(fc->motor[i]))
         {
-            fc->desired_alt           = fc->pos_alt;
-            fc->altitude_compensation = 0.0f;
+            flight_control_inhibit(fc);
+            return;
         }
+        fc->motor[i] = constrain(fc->motor[i], 0, 1);
     }
 }
 
@@ -311,30 +297,6 @@ void flight_control_set_position(flight_control_t *fc,
     fc->pos_e   = east;
     fc->pos_alt = alt;
 
-    // 首次获取有效高度时，记录为目标高度
-    if (fc->desired_alt == 0.0f && alt != 0.0f)
-    {
-        fc->desired_alt = alt;
-    }
-}
-
-void flight_control_set_armed(flight_control_t *fc, uint8_t armed)
-{
-    fc->armed = armed;
-
-    if (!armed)
-    {
-        // 解锁时重置所有PID
-        pid_reset(&fc->pid_angle_roll);
-        pid_reset(&fc->pid_angle_pitch);
-        pid_reset(&fc->pid_angle_yaw);
-        pid_reset(&fc->pid_rate_roll);
-        pid_reset(&fc->pid_rate_pitch);
-        pid_reset(&fc->pid_rate_yaw);
-        pid_reset(&fc->pid_pos_n);
-        pid_reset(&fc->pid_pos_e);
-        pid_reset(&fc->pid_alt);
-    }
 }
 
 void flight_control_get_motor(flight_control_t *fc, float *motor)
@@ -377,7 +339,9 @@ void flight_control_set_pid(flight_control_t *fc, int type, int axis,
             pid = &fc->pid_pos_e;
     }
 
-    if (pid)
+    if (pid && !fc->armed && isfinite(kp) && isfinite(ki) && isfinite(kd)
+        && kp >= 0 && ki >= 0 && kd >= 0
+        && (type != 1 || (kp <= 3.2767f && ki <= 3.2767f && kd <= 3.2767f)))
     {
         pid->kp = kp;
         pid->ki = ki;
@@ -385,20 +349,18 @@ void flight_control_set_pid(flight_control_t *fc, int type, int axis,
     }
 }
 
-// ==================== 控制线程 ====================
-
 // 电机输出转换：将0-1映射到DSHOT throttle值
 // armed: 1 = 解锁, 0 = 锁定
-static uint16_t motor_to_dshot(float motor_value, uint8_t armed)
+uint16_t flight_motor_command(float motor_value, bool armed)
 {
     // 锁定状态：发送0（电机停止）
-    if (!armed)
+    if (!armed || !isfinite(motor_value) || motor_value < 0 || motor_value > 1)
     {
         return 0; // DSHOT_CMD_MOTOR_STOP
     }
 
     // 解锁状态
-    // 5%油门怠速 = 0.05 * (2047-48) + 48 ≈ 144
+    // 5%油门怠速 = 0.05 * (2047-48) + 48 ≈ 148
     if (motor_value < 0.05f)
     {
         motor_value = 0.05f;
@@ -412,308 +374,3 @@ static uint16_t motor_to_dshot(float motor_value, uint8_t armed)
 
     return dshot_value;
 }
-
-// 发送DSHOT命令5次（确保电调接收）
-static void dshot600_send_cmd_5times(uint8_t channel, uint16_t cmd)
-{
-    for (int i = 0; i < 5; i++)
-    {
-        dshot600_send_packet(channel, cmd);
-    }
-}
-
-extern uint16_t imu_cnt;
-extern uint16_t pid_cnt;
-// 获取当前姿态和角速度
-extern FLOAT_ANGLE Att_Angle;
-extern FLOAT_XYZ   Gyr_filt;
-static void        flight_control_thread_entry(void *parameter)
-{
-    flight_control_t *fc = &g_flight_control;
-    extern elrsDev_t  g_elrs_receiver;
-    int8_t            imu_cnt = 0;
-
-    while (1)
-    {
-        rt_sem_take(control_sem, RT_WAITING_FOREVER);
-
-        // 准备传感器数据
-        IMU_Prepare_Data();
-        // 弧度小于limit/秒，认为是静止
-        if ((Gyr_filt.Z < yaw_threshold) && (Gyr_filt.Z > -yaw_threshold))
-        {
-            Gyr_filt.Z = 0;
-        }
-        // 执行姿态解算
-        IMUupdate(&Gyr_filt, &Acc_filt, &Att_Angle);
-        imu_cnt++;
-
-        if (imu_cnt == PID_SEND_DIV)
-        {
-
-            // 获取遥控器输入（标准化到 -1 ~ 1）
-            float roll     = g_elrs_receiver.ch1_roll / 1000.0f;
-            float pitch    = g_elrs_receiver.ch2_pitch / 1000.0f;
-            float yaw      = g_elrs_receiver.ch4_yaw / 1000.0f;
-            float throttle = (g_elrs_receiver.ch3_throttle + 1000) / 2000.0f; // 0 ~ 1
-            // 设置遥控器输入
-            flight_control_set_rc(fc, roll, pitch, yaw, throttle);
-
-            // 解锁检测（油门必须在最低位才能解锁，防止误推油门起飞）
-            if (g_elrs_receiver.ch5_arm > 500 && g_elrs_receiver.ch3_throttle <= -950)
-            {
-                flight_control_set_armed(fc, 1);
-            }
-            else if (g_elrs_receiver.ch5_arm <= 500)
-            {
-                flight_control_set_armed(fc, 0);
-            }
-            // 否则保持当前armed状态不变
-
-            // 模式检测
-            if (g_elrs_receiver.ch7_mode < -500)
-            {
-                // 模式扳机初始位
-                flight_control_set_mode(fc, FLIGHT_MODE_ACRO);
-            }
-            else if (g_elrs_receiver.ch7_mode > 500)
-            {
-                // 完全释放
-                flight_control_set_mode(fc, FLIGHT_MODE_HOLD);
-            }
-            else
-            {
-                // 中间位
-                flight_control_set_mode(fc, FLIGHT_MODE_ANGLE);
-            }
-
-            flight_control_set_attitude(fc, Att_Angle.rol, Att_Angle.pit, Att_Angle.yaw);
-
-            // Y是roll,X是pitch,Z是yaw
-            flight_control_set_gyro(fc, -(Gyr_filt.Y * 57.3f), Gyr_filt.X * 57.3f, -(Gyr_filt.Z * 57.3f));
-
-            // 获取EKF融合后的位置（由position线程更新）
-            float north, east, alt;
-            position_ekf_get_position(&g_position_ekf, &north, &east, &alt);
-            flight_control_set_position(fc, north, east, alt);
-            fc->ekf_ready = position_ekf_ready(&g_position_ekf);
-
-            // 执行PID控制运算
-            flight_control_update(fc);
-
-            // 获取电机输出并发送到DSHOT
-            float motor[4];
-            flight_control_get_motor(fc, motor);
-
-            dshot600_send_packet(0, motor_to_dshot(motor[3], fc->armed)); // M4
-            dshot600_send_packet(1, motor_to_dshot(motor[2], fc->armed)); // M3
-            dshot600_send_packet(2, motor_to_dshot(motor[1], fc->armed)); // M2
-            dshot600_send_packet(3, motor_to_dshot(motor[0], fc->armed)); // M1
-            imu_cnt = 0;
-        }
-
-        // 发送测试电调顺序
-        // dshot600_send_packet(0, 0x00); // M4
-        // dshot600_send_packet(1, 0x01); // M3
-        // dshot600_send_packet(2, 0x02); // M2
-        // dshot600_send_packet(3, 0x03); // M1
-    }
-}
-
-// ==================== MSH命令 ====================
-
-// 武装/解缆命令
-static void fc_arm(int argc, char *argv[])
-{
-    if (argc < 2)
-    {
-        rt_kprintf("Usage: fc_arm <0|1>\n");
-        rt_kprintf("  0 = disarmed (锁定)\n");
-        rt_kprintf("  1 = armed (解锁)\n");
-        return;
-    }
-
-    uint8_t arm = atoi(argv[1]);
-    flight_control_set_armed(&g_flight_control, arm);
-    rt_kprintf("Flight control %s\n", arm ? "ARMED" : "DISARMED");
-}
-
-// 蜂鸣器测试命令
-static void fc_beep(int argc, char *argv[])
-{
-    if (argc < 2)
-    {
-        rt_kprintf("Usage: fc_beep <1-5>\n");
-        rt_kprintf("  1-5 = beep type\n");
-        return;
-    }
-
-    uint8_t beep_type = atoi(argv[1]);
-    if (beep_type < 1 || beep_type > 5)
-    {
-        rt_kprintf("Invalid beep type (1-5)\n");
-        return;
-    }
-
-    // 发送5次确保电调接收
-    for (int ch = 0; ch < 4; ch++)
-    {
-        dshot600_send_cmd_5times(ch, DSHOT_CMD_BEEP_1 - 1 + beep_type);
-    }
-    rt_kprintf("Beep %d sent\n", beep_type);
-}
-
-// 电机换向命令
-static void fc_dir(int argc, char *argv[])
-{
-    if (argc < 2)
-    {
-        rt_kprintf("Usage: fc_dir <1|2>\n");
-        rt_kprintf("  1 = direction 1\n");
-        rt_kprintf("  2 = direction 2\n");
-        return;
-    }
-
-    uint8_t direction = atoi(argv[1]);
-    if (direction < 1 || direction > 2)
-    {
-        rt_kprintf("Invalid direction (1-2)\n");
-        return;
-    }
-
-    // 发送5次确保电调接收
-    for (int ch = 0; ch < 4; ch++)
-    {
-        if (direction == 1)
-        {
-            dshot600_send_cmd_5times(ch, DSHOT_CMD_ROTATION_DIR_1);
-        }
-        else
-        {
-            dshot600_send_cmd_5times(ch, DSHOT_CMD_ROTATION_DIR_2);
-        }
-    }
-    rt_kprintf("Rotation direction %d sent\n", direction);
-}
-
-// 电机测试命令（按通道）
-static void fc_motor(int argc, char *argv[])
-{
-    if (argc < 3)
-    {
-        rt_kprintf("Usage: fc_motor <channel> <throttle>\n");
-        rt_kprintf("  channel: 0-3\n");
-        rt_kprintf("  throttle: 0-100 (%%)\n");
-        return;
-    }
-
-    uint8_t channel  = atoi(argv[1]);
-    uint8_t throttle = atoi(argv[2]);
-
-    if (channel > 3 || throttle > 100)
-    {
-        rt_kprintf("Invalid parameter\n");
-        return;
-    }
-
-    // 转换为DSHOT值
-    uint16_t dshot_val = (throttle * (2047 - 48) / 100) + 48;
-    dshot600_send_packet(channel, dshot_val);
-    rt_kprintf("Motor %d: throttle %d%% (DSHOT=%d)\n", channel, throttle, dshot_val);
-}
-
-MSH_CMD_EXPORT(fc_arm, "arm/disarm flight control");
-MSH_CMD_EXPORT(fc_beep, "send beep command to ESC");
-MSH_CMD_EXPORT(fc_dir, "set motor rotation direction");
-MSH_CMD_EXPORT(fc_motor, "test motor with throttle");
-
-// ==================== 角速度环参数设置命令 ====================
-
-// 设置角速度环Kp值
-static void fc_set_rate_kp(int argc, char *argv[])
-{
-    if (argc < 4)
-    {
-        rt_kprintf("Usage: fc_set_rate_kp <roll> <pitch> <yaw>\n");
-        rt_kprintf("  Example: fc_set_rate_kp 2.0 -2.0 2.5\n");
-        return;
-    }
-
-    g_flight_control.pid_rate_roll.kp  = atof(argv[1]);
-    g_flight_control.pid_rate_pitch.kp = atof(argv[2]);
-    g_flight_control.pid_rate_yaw.kp   = atof(argv[3]);
-
-    char str[64];
-    snprintf(str, sizeof(str), "Rate Kp set: Roll=%.2f, Pitch=%.2f, Yaw=%.2f\n",
-             g_flight_control.pid_rate_roll.kp,
-             g_flight_control.pid_rate_pitch.kp,
-             g_flight_control.pid_rate_yaw.kp);
-    rt_kprintf(str);
-}
-
-// 设置角速度上限
-static void fc_set_rate_limit(int argc, char *argv[])
-{
-    if (argc < 2)
-    {
-        rt_kprintf("Usage: fc_set_rate_limit <deg/s>\n");
-        rt_kprintf("  Current: %.1f deg/s\n", rate_limit_max);
-        rt_kprintf("  Example: fc_set_rate_limit 500\n");
-        return;
-    }
-
-    rate_limit_max = atof(argv[1]);
-
-    char str[64];
-    snprintf(str, sizeof(str), "Rate limit set to: %.1f deg/s\n", rate_limit_max);
-    rt_kprintf(str);
-}
-
-// 设置角速度环Ki值
-static void fc_set_rate_ki(int argc, char *argv[])
-{
-    if (argc < 4)
-    {
-        rt_kprintf("Usage: fc_set_rate_ki <roll> <pitch> <yaw>\n");
-        rt_kprintf("  Example: fc_set_rate_ki 0.05 0.05 0.1\n");
-        return;
-    }
-
-    g_flight_control.pid_rate_roll.ki  = atof(argv[1]);
-    g_flight_control.pid_rate_pitch.ki = atof(argv[2]);
-    g_flight_control.pid_rate_yaw.ki   = atof(argv[3]);
-
-    char str[64];
-    snprintf(str, sizeof(str), "Rate Ki set: Roll=%.3f, Pitch=%.3f, Yaw=%.3f\n",
-             g_flight_control.pid_rate_roll.ki,
-             g_flight_control.pid_rate_pitch.ki,
-             g_flight_control.pid_rate_yaw.ki);
-    rt_kprintf(str);
-}
-
-// 设置角速度环Kd值
-static void fc_set_rate_kd(int argc, char *argv[])
-{
-    if (argc < 4)
-    {
-        rt_kprintf("Usage: fc_set_rate_kd <roll> <pitch> <yaw>\n");
-        rt_kprintf("  Example: fc_set_rate_kd 0.1 0.1 0.15\n");
-        return;
-    }
-
-    g_flight_control.pid_rate_roll.kd  = atof(argv[1]);
-    g_flight_control.pid_rate_pitch.kd = atof(argv[2]);
-    g_flight_control.pid_rate_yaw.kd   = atof(argv[3]);
-
-    char str[64];
-    snprintf(str, sizeof(str), "Rate Kd set: Roll=%.3f, Pitch=%.3f, Yaw=%.3f\n",
-             g_flight_control.pid_rate_roll.kd,
-             g_flight_control.pid_rate_pitch.kd,
-             g_flight_control.pid_rate_yaw.kd);
-    rt_kprintf(str);
-}
-
-MSH_CMD_EXPORT(fc_set_rate_kp, "set rate PID Kp");
-MSH_CMD_EXPORT(fc_set_rate_limit, "set rate limit");
-MSH_CMD_EXPORT(fc_set_rate_ki, "set rate PID Ki");
-MSH_CMD_EXPORT(fc_set_rate_kd, "set rate PID Kd");

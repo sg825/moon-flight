@@ -56,10 +56,13 @@ struct baroDev_s
 {
     // 基础数据
     uint32_t pressure; // 气压值 (Pa)
-    uint32_t temp;     // 温度值 (0.01°C)
+    int32_t  temp;     // 温度值 (0.01°C)
     int32_t  altitude; // 海拔高度 (cm)
 
     uint8_t ID; // 芯片ID
+    bool pending;        // 等待强制转换完成
+    bool valid;          // 已有成功补偿的读数，出错后清除
+    uint32_t started_ms;
 
     // 函数指针
     bool (*init)(baroDev_t *);

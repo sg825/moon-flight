@@ -1,6 +1,7 @@
 #ifndef _IMU_H_
 #define _IMU_H_
 
+#include <stdbool.h>
 #include <rtthread.h>
 
 #define M_PI 3.1415926f
@@ -41,6 +42,8 @@ extern float       imu_Kp;
 extern float       imu_Ki;
 
 // 初始化惯导系统
-void IMU_init(void);
+bool IMU_init(void);
+bool IMU_Prepare_Data(void);
+bool IMUupdate(FLOAT_XYZ *gyro, FLOAT_XYZ *acc, FLOAT_ANGLE *angle);
 
 #endif

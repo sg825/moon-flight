@@ -99,11 +99,16 @@ rt_err_t rt_hw_spi_device_attach(const char *bus_name, const char *device_name, 
 
     /* attach the device to spi bus */
     spi_device = (struct rt_spi_device *)rt_malloc(sizeof(struct rt_spi_device));
-    RT_ASSERT(spi_device != RT_NULL);
+    if (!spi_device) return -RT_ENOMEM;
     cs_pin = (struct at32_spi_cs *)rt_malloc(sizeof(struct at32_spi_cs));
-    RT_ASSERT(cs_pin != RT_NULL);
+    if (!cs_pin)
+    {
+        rt_free(spi_device);
+        return -RT_ENOMEM;
+    }
     cs_pin->gpio_x = cs_gpiox;
     cs_pin->gpio_pin = cs_gpio_pin;
+    spi_device->bus = RT_NULL;
     result = rt_spi_bus_attach_device(spi_device, device_name, bus_name, (void *)cs_pin);
 
     if (result != RT_EOK)
@@ -111,7 +116,14 @@ rt_err_t rt_hw_spi_device_attach(const char *bus_name, const char *device_name, 
         LOG_D("%s attach to %s faild, %d\n", device_name, bus_name, result);
     }
 
-    RT_ASSERT(result == RT_EOK);
+    if (result != RT_EOK)
+    {
+        if (spi_device->bus && spi_device->bus->owner == spi_device)
+            spi_device->bus->owner = RT_NULL;
+        rt_free(cs_pin);
+        rt_free(spi_device);
+        return result;
+    }
 
     LOG_D("%s attach to %s done", device_name, bus_name);
 
@@ -289,7 +301,50 @@ static void _spi_dma_transmit(struct at32_spi *instance, rt_uint8_t *buffer, rt_
     dma_channel_enable(dma_channel, TRUE);
 }
 
-static void _spi_polling_receive_transmit(struct at32_spi *instance, rt_uint8_t *recv_buf, rt_uint8_t *send_buf, \
+/* Bound both polling and interrupt completion, including a stalled tick. */
+static rt_bool_t spi_wait_flag(spi_type *spi, rt_uint32_t flag)
+{
+    rt_uint32_t spins = 10000;
+    while (spi_i2s_flag_get(spi, flag) == RESET)
+        if (--spins == 0) return RT_FALSE;
+    return RT_TRUE;
+}
+
+static rt_bool_t spi_wait_dma(struct at32_spi_config *cfg, rt_bool_t rx,
+                             rt_uint16_t count, rt_uint32_t hz)
+{
+    /* Short SPI1 IMU exchanges have an 80 us budget. Other devices get
+     * a length-dependent budget. SysTick is a down-counter. */
+    rt_uint32_t reload = SysTick->LOAD + 1U;
+    rt_uint32_t prev = SysTick->VAL;
+    rt_uint32_t elapsed = 0;
+    rt_uint32_t budget = reload * 2U;
+    if (count <= 16U && hz >= 10000000U)
+        budget = (reload * RT_TICK_PER_SECOND / 1000000U) * 80U;
+    else if (count > 16U)
+        budget += reload * ((rt_uint32_t)count / 32U);
+    rt_uint32_t spins = budget + 1000U;
+
+    while (!cfg->dma_tx->dma_done || (rx && !cfg->dma_rx->dma_done) ||
+           spi_i2s_flag_get(cfg->spi_x, SPI_I2S_BF_FLAG) != RESET)
+    {
+        rt_uint32_t now = SysTick->VAL;
+        elapsed += prev >= now ? prev - now : prev + reload - now;
+        if (elapsed >= budget || --spins == 0) return RT_FALSE;
+        prev = now;
+    }
+    return RT_TRUE;
+}
+
+static void spi_abort_channel(struct dma_config *dma)
+{
+    if (!dma) return;
+    dma_interrupt_enable(dma->dma_channel, DMA_FDT_INT, FALSE);
+    dma_channel_enable(dma->dma_channel, FALSE);
+    dma->dma_x->clr = DMA_GLO_FLAG << (4 * (dma->channel_index - 1));
+}
+
+static rt_bool_t _spi_polling_receive_transmit(struct at32_spi *instance, rt_uint8_t *recv_buf, rt_uint8_t *send_buf, \
                                           rt_uint32_t size, rt_uint8_t data_mode)
 {
     /* data frame length 8 bit */
@@ -310,12 +365,12 @@ static void _spi_polling_receive_transmit(struct at32_spi *instance, rt_uint8_t 
             }
 
             /* wait until the transmit buffer is empty */
-            while(spi_i2s_flag_get(instance->config->spi_x, SPI_I2S_TDBE_FLAG) == RESET);
+            if (!spi_wait_flag(instance->config->spi_x, SPI_I2S_TDBE_FLAG)) return RT_FALSE;
             /* send the byte */
             spi_i2s_data_transmit(instance->config->spi_x, data);
 
             /* wait until a data is received */
-            while(spi_i2s_flag_get(instance->config->spi_x, SPI_I2S_RDBF_FLAG) == RESET);
+            if (!spi_wait_flag(instance->config->spi_x, SPI_I2S_RDBF_FLAG)) return RT_FALSE;
             /* get the received data */
             data = spi_i2s_data_receive(instance->config->spi_x);
 
@@ -342,12 +397,12 @@ static void _spi_polling_receive_transmit(struct at32_spi *instance, rt_uint8_t 
             }
 
             /* wait until the transmit buffer is empty */
-            while(spi_i2s_flag_get(instance->config->spi_x, SPI_I2S_TDBE_FLAG) == RESET);
+            if (!spi_wait_flag(instance->config->spi_x, SPI_I2S_TDBE_FLAG)) return RT_FALSE;
             /* send the byte */
             spi_i2s_data_transmit(instance->config->spi_x, data);
 
             /* wait until a data is received */
-            while(spi_i2s_flag_get(instance->config->spi_x, SPI_I2S_RDBF_FLAG) == RESET);
+            if (!spi_wait_flag(instance->config->spi_x, SPI_I2S_RDBF_FLAG)) return RT_FALSE;
             /* get the received data */
             data = spi_i2s_data_receive(instance->config->spi_x);
 
@@ -357,6 +412,7 @@ static void _spi_polling_receive_transmit(struct at32_spi *instance, rt_uint8_t 
             }
         }
     }
+    return RT_TRUE;
 }
 
 static rt_ssize_t xfer(struct rt_spi_device* device, struct rt_spi_message* message)
@@ -409,73 +465,35 @@ static rt_ssize_t xfer(struct rt_spi_device* device, struct rt_spi_message* mess
             recv_buf = (rt_uint8_t *)message->recv_buf + already_send_length;
         }
 
-        /* start once data exchange in dma mode */
-        if (message->send_buf && message->recv_buf)
+        struct at32_spi_config *cfg = instance->config;
+        if (!send_buf && !recv_buf)
+            goto abort_xfer;
+        if (!send_buf)
         {
-            if ((instance->config->spi_dma_flag & RT_DEVICE_FLAG_DMA_RX) && \
-                (instance->config->spi_dma_flag & RT_DEVICE_FLAG_DMA_TX))
-            {
-                _spi_dma_receive(instance, (uint8_t *)recv_buf, send_length);
-                _spi_dma_transmit(instance, (uint8_t *)send_buf, send_length);
-                /* wait transfer complete */
-                while(spi_i2s_flag_get(instance->config->spi_x, SPI_I2S_BF_FLAG) != RESET);
-                while((instance->config->dma_tx->dma_done == RT_FALSE) || (instance->config->dma_rx->dma_done == RT_FALSE));
-                /* clear rx overrun flag */
-                spi_i2s_flag_clear(instance->config->spi_x, SPI_I2S_ROERR_FLAG);
-                spi_enable(instance->config->spi_x, FALSE);
-                spi_enable(instance->config->spi_x, TRUE);
-            }
-            else
-            {
-                _spi_polling_receive_transmit(instance, (uint8_t *)recv_buf, (uint8_t *)send_buf, send_length, config->data_width);
-            }
+            memset(recv_buf, 0xff, send_length);
+            send_buf = recv_buf;
         }
-        else if (message->send_buf)
+        if ((cfg->spi_dma_flag & RT_DEVICE_FLAG_DMA_TX) &&
+            (!recv_buf || (cfg->spi_dma_flag & RT_DEVICE_FLAG_DMA_RX)))
         {
-            if (instance->config->spi_dma_flag & RT_DEVICE_FLAG_DMA_TX)
-            {
-                _spi_dma_transmit(instance, (uint8_t *)send_buf, send_length);
-                /* wait transfer complete */
-                while(spi_i2s_flag_get(instance->config->spi_x, SPI_I2S_BF_FLAG) != RESET);
-                while(instance->config->dma_tx->dma_done == RT_FALSE);
-                /* clear rx overrun flag */
-                spi_i2s_flag_clear(instance->config->spi_x, SPI_I2S_ROERR_FLAG);
-                spi_enable(instance->config->spi_x, FALSE);
-                spi_enable(instance->config->spi_x, TRUE);
-            }
-            else
-            {
-                _spi_polling_receive_transmit(instance, RT_NULL, (uint8_t *)send_buf, send_length, config->data_width);
-            }
-
-            if (message->cs_release && (device->config.mode & RT_SPI_3WIRE))
-            {
-                /* release the cs by disable spi when using 3 wires spi */
-                spi_enable(instance->config->spi_x, FALSE);
-            }
+            if (recv_buf) _spi_dma_receive(instance, recv_buf, send_length);
+            _spi_dma_transmit(instance, (uint8_t *)send_buf, send_length);
+            if (!spi_wait_dma(cfg, recv_buf != RT_NULL, send_length, config->max_hz))
+                goto abort_xfer;
+            spi_i2s_flag_clear(cfg->spi_x, SPI_I2S_ROERR_FLAG);
+            spi_enable(cfg->spi_x, FALSE);
+            spi_enable(cfg->spi_x, TRUE);
         }
         else
         {
-            memset((void *)recv_buf, 0xff, send_length);
-            if (instance->config->spi_dma_flag & RT_DEVICE_FLAG_DMA_RX)
-            {
-                _spi_dma_receive(instance, (uint8_t *)recv_buf, send_length);
-                _spi_dma_transmit(instance, (uint8_t *)recv_buf, send_length);
-                /* wait transfer complete */
-                while(spi_i2s_flag_get(instance->config->spi_x, SPI_I2S_BF_FLAG) != RESET);
-                while((instance->config->dma_tx->dma_done == RT_FALSE) || (instance->config->dma_rx->dma_done == RT_FALSE));
-                /* clear rx overrun flag */
-                spi_i2s_flag_clear(instance->config->spi_x, SPI_I2S_ROERR_FLAG);
-                spi_enable(instance->config->spi_x, FALSE);
-                spi_enable(instance->config->spi_x, TRUE);
-            }
-            else
-            {
-                /* clear the old error flag */
-                spi_i2s_flag_clear(instance->config->spi_x, SPI_I2S_ROERR_FLAG);
-                _spi_polling_receive_transmit(instance, (uint8_t *)recv_buf, (uint8_t *)recv_buf, send_length, config->data_width);
-            }
+            if (!message->send_buf)
+                spi_i2s_flag_clear(cfg->spi_x, SPI_I2S_ROERR_FLAG);
+            if (!_spi_polling_receive_transmit(instance, recv_buf, (uint8_t *)send_buf,
+                                               send_length, config->data_width))
+                goto abort_xfer;
         }
+        if (!recv_buf && message->cs_release && (config->mode & RT_SPI_3WIRE))
+            spi_enable(cfg->spi_x, FALSE);
     }
 
     /* release cs */
@@ -486,15 +504,27 @@ static rt_ssize_t xfer(struct rt_spi_device* device, struct rt_spi_message* mess
     }
 
     return message->length;
+
+abort_xfer:
+    /* The transfer may be the address phase with cs_release == 0.
+     * Stop DMA before the caller reuses its stack buffers. */
+    spi_i2s_dma_transmitter_enable(instance->config->spi_x, FALSE);
+    spi_i2s_dma_receiver_enable(instance->config->spi_x, FALSE);
+    spi_abort_channel(instance->config->dma_tx);
+    spi_abort_channel(instance->config->dma_rx);
+    spi_enable(instance->config->spi_x, FALSE);
+    gpio_bits_set(at32_spi_cs->gpio_x, at32_spi_cs->gpio_pin);
+    spi_i2s_flag_clear(instance->config->spi_x, SPI_I2S_ROERR_FLAG);
+    spi_enable(instance->config->spi_x, TRUE);
+    return -RT_ETIMEOUT;
 }
 
 static void _dma_base_channel_check(struct at32_spi *instance)
 {
-    dma_channel_type *rx_channel = instance->config->dma_rx->dma_channel;
-    dma_channel_type *tx_channel = instance->config->dma_tx->dma_channel;
 
     if(instance->config->spi_dma_flag & RT_DEVICE_FLAG_DMA_RX)
     {
+        dma_channel_type *rx_channel = instance->config->dma_rx->dma_channel;
         instance->config->dma_rx->dma_done = RT_TRUE;
         instance->config->dma_rx->dma_x = (dma_type *)((rt_uint32_t)rx_channel & ~0xFF);
         instance->config->dma_rx->channel_index = ((((rt_uint32_t)rx_channel & 0xFF) - 8) / 0x14) + 1;
@@ -502,6 +532,7 @@ static void _dma_base_channel_check(struct at32_spi *instance)
 
     if(instance->config->spi_dma_flag & RT_DEVICE_FLAG_DMA_TX)
     {
+        dma_channel_type *tx_channel = instance->config->dma_tx->dma_channel;
         instance->config->dma_tx->dma_done = RT_TRUE;
         instance->config->dma_tx->dma_x = (dma_type *)((rt_uint32_t)tx_channel & ~0xFF);
         instance->config->dma_tx->channel_index = ((((rt_uint32_t)tx_channel & 0xFF) - 8) / 0x14) + 1;
@@ -589,7 +620,7 @@ void spi_dma_isr(struct dma_config *dma_instance)
     if ((reg_sts & (DMA_FDT_FLAG << (4 * (index - 1)))) != RESET)
     {
         /* clear dma flag */
-        dma_instance->dma_x->clr |= (rt_uint32_t)((DMA_FDT_FLAG << (4 * (index - 1))) | \
+        dma_instance->dma_x->clr = (rt_uint32_t)((DMA_FDT_FLAG << (4 * (index - 1))) | \
                                                   (DMA_HDT_FLAG << (4 * (index - 1))));
         /* disable interrupt */
         dma_interrupt_enable(dma_instance->dma_channel, DMA_FDT_INT, FALSE);

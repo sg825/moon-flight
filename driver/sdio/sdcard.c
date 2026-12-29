@@ -73,6 +73,10 @@ uint8_t              convert_from_bytes_to_power_of_two(uint16_t number_of_bytes
  */
 sd_error_status_type sd_init(void)
 {
+#ifndef MOON_SD_BENCH
+    // PA2/PA3 are owned by GPS and PC2 by the status LED in the flight build.
+    return SD_ERROR;
+#endif
     uint16_t             clkdiv           = 0;
     sd_error_status_type status           = SD_OK;
     gpio_init_type       gpio_init_struct = {0};

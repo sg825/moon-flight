@@ -1,5 +1,6 @@
 #include "ano_data.h"
-#include "bz121.h"
+#include <rtdevice.h>
+#include <math.h>
 #include <rtthread.h>
 
 // 数据拆分宏定义，在发送大于1字节的数据类型时，比如int16、float等，需要把数据拆分成单独字节进行发送
@@ -8,14 +9,15 @@
 #define BYTE2(dwTemp) (*((char *)(&dwTemp) + 2))
 #define BYTE3(dwTemp) (*((char *)(&dwTemp) + 3))
 
-#if ANO_DT_DEBUG
-
-static void ano_send_data(uint8_t *buff, uint8_t len)
+// RT-Thread 控制台的 STREAM 写入会将 0x0a 扩展成 CRLF，二进制帧直接走串口。
+static void ano_send_data(const uint8_t *buff, uint8_t len)
 {
-    for (uint8_t i = 0; i < len; i++)
-    {
-        rt_kprintf("%c", buff[i]);
-    }
+    struct rt_serial_device *port = (struct rt_serial_device *)rt_console_get_device();
+    if (!port || !port->ops || !port->ops->putc)
+        return;
+    for (uint8_t i = 0; i < len; ++i)
+        if (port->ops->putc(port, (char)buff[i]) < 0)
+            break;
 }
 
 void ANO_DT_Send_Euler_Angles(float A, float B, float C)
@@ -26,7 +28,7 @@ void ANO_DT_Send_Euler_Angles(float A, float B, float C)
     uint8_t _cnt     = 0;
     int16_t A_int    = (int16_t)(A * 100);
     int16_t B_int    = (int16_t)(B * 100);
-    int16_t C_int    = (int16_t)(C * 100);
+    int16_t C_int    = (int16_t)(remainderf(C, 360.0f) * 100);
 
     BUFF[_cnt++] = 0xAA; // 帧头
     BUFF[_cnt++] = 0xFF; // 目标地址
@@ -298,7 +300,7 @@ void ANO_DT_Send_GPS_Data(
     ano_send_data(BUFF, _cnt);
 }
 
-// PID参数发送函数 (0xF1)
+// 0xF4 保留角速度增益的四位小数。
 // 发送角速度环的Kp、Ki、Kd参数和角速度上限
 void ANO_DT_Send_PID_Params(float rate_kp_roll, float rate_kp_pitch, float rate_kp_yaw,
                             float rate_ki_roll, float rate_ki_pitch, float rate_ki_yaw,
@@ -311,22 +313,22 @@ void ANO_DT_Send_PID_Params(float rate_kp_roll, float rate_kp_pitch, float rate_
     uint8_t addcheck = 0;
     uint8_t _cnt     = 0;
 
-    // 将float转为int16乘以100发送（保持2位小数精度）
-    int16_t kp_r  = (int16_t)(rate_kp_roll * 100);
-    int16_t kp_p  = (int16_t)(rate_kp_pitch * 100);
-    int16_t kp_y  = (int16_t)(rate_kp_yaw * 100);
-    int16_t ki_r  = (int16_t)(rate_ki_roll * 100);
-    int16_t ki_p  = (int16_t)(rate_ki_pitch * 100);
-    int16_t ki_y  = (int16_t)(rate_ki_yaw * 100);
-    int16_t kd_r  = (int16_t)(rate_kd_roll * 100);
-    int16_t kd_p  = (int16_t)(rate_kd_pitch * 100);
-    int16_t kd_y  = (int16_t)(rate_kd_yaw * 100);
+    // 0xF4 角速度参数按 10000 缩放。
+    int16_t kp_r  = (int16_t)lroundf(rate_kp_roll * 10000.0f);
+    int16_t kp_p  = (int16_t)lroundf(rate_kp_pitch * 10000.0f);
+    int16_t kp_y  = (int16_t)lroundf(rate_kp_yaw * 10000.0f);
+    int16_t ki_r  = (int16_t)lroundf(rate_ki_roll * 10000.0f);
+    int16_t ki_p  = (int16_t)lroundf(rate_ki_pitch * 10000.0f);
+    int16_t ki_y  = (int16_t)lroundf(rate_ki_yaw * 10000.0f);
+    int16_t kd_r  = (int16_t)lroundf(rate_kd_roll * 10000.0f);
+    int16_t kd_p  = (int16_t)lroundf(rate_kd_pitch * 10000.0f);
+    int16_t kd_y  = (int16_t)lroundf(rate_kd_yaw * 10000.0f);
     int16_t limit = (int16_t)(rate_limit); // 角速度上限
 
     BUFF[_cnt++] = 0xAA; // 帧头
     BUFF[_cnt++] = 0xFF; // 目标地址
-    BUFF[_cnt++] = 0xF1; // 功能码：PID参数
-    BUFF[_cnt++] = 20;   // 数据长度：22字节
+    BUFF[_cnt++] = 0xF4; // 功能码：PID参数
+    BUFF[_cnt++] = 20;   // 数据长度：20字节
 
     // Kp: Roll, Pitch, Yaw
     BUFF[_cnt++] = BYTE0(kp_r);
@@ -489,32 +491,3 @@ void ANO_DT_Send_Pos_PID(float pos_kp_n, float pos_kp_e, float pos_ki_n, float p
     ano_send_data(BUFF, _cnt);
 #endif
 }
-
-#else
-
-void ANO_DT_Send_Euler_Angles(float A, float B, float C) {}
-void ANO_DT_Send_IMU_RawData(int16_t Ax, int16_t Ay, int16_t Az, int16_t Gx, int16_t Gy, int16_t Gz, uint8_t SHOCK_STA) {}
-void ANO_DT_Send_Att_RawData(float V0, float V1, float V2, float V3) {}
-void ANO_DT_Send_Sensor_Data(int16_t mag_x, int16_t mag_y, int16_t mag_z, int32_t alt_bar, int16_t temp, uint8_t bar_sta, uint8_t mag_sta) {}
-void ANO_DT_Send_RC_ChData(int16_t rol, int16_t pit, int16_t thr, int16_t yaw, int16_t aux1, int16_t aux2, int16_t aux3, int16_t aux4, int16_t aux5, int16_t aux6) {}
-void ANO_DT_Send_RC_ExData(int16_t aux7, int16_t aux8, int16_t aux9, int16_t aux10) {}
-void ANO_DT_Send_GPS_Data(uint8_t fix_sta, uint8_t s_num,
-                          int32_t lng, int32_t lat, int32_t alt_gps,
-                          int16_t n_spe, int16_t e_spe, int16_t d_spe,
-                          uint8_t pdop, uint8_t sacc, uint8_t vacc) {}
-
-void ANO_DT_Send_PID_Params(float rate_kp_roll, float rate_kp_pitch, float rate_kp_yaw,
-                            float rate_ki_roll, float rate_ki_pitch, float rate_ki_yaw,
-                            float rate_kd_roll, float rate_kd_pitch, float rate_kd_yaw,
-                            float rate_limit) {}
-
-void ANO_DT_Send_Angle_PID(float angle_kp_roll, float angle_kp_pitch, float angle_kp_yaw,
-                           float angle_ki_roll, float angle_ki_pitch, float angle_ki_yaw,
-                           float angle_kd_roll, float angle_kd_pitch, float angle_kd_yaw,
-                           float angle_limit) {}
-
-void ANO_DT_Send_Pos_PID(float pos_kp_n, float pos_kp_e, float pos_ki_n, float pos_ki_e,
-                         float pos_kd_n, float pos_kd_e, float alt_kp, float alt_ki, float alt_kd,
-                         float alt_limit) {}
-
-#endif

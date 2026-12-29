@@ -195,12 +195,15 @@ static rt_err_t at32_control(struct rt_serial_device *serial, int cmd, void *arg
 
 #ifdef RT_SERIAL_USING_DMA
         /* disable DMA */
-        if (ctrl_arg == RT_DEVICE_FLAG_DMA_RX)
+        if (ctrl_arg == RT_DEVICE_FLAG_DMA_RX && instance->dma_rx)
         {
+            usart_interrupt_enable(instance->uart_x, USART_IDLE_INT, FALSE);
+            usart_interrupt_enable(instance->uart_x, USART_PERR_INT, FALSE);
+            usart_dma_receiver_enable(instance->uart_x, FALSE);
             nvic_irq_disable(instance->dma_rx->dma_irqn);
             dma_reset(instance->dma_rx->dma_channel);
         }
-        else if (ctrl_arg == RT_DEVICE_FLAG_DMA_TX)
+        else if (ctrl_arg == RT_DEVICE_FLAG_DMA_TX && instance->dma_tx)
         {
             nvic_irq_disable(instance->dma_tx->dma_irqn);
             dma_reset(instance->dma_tx->dma_channel);
@@ -213,6 +216,9 @@ static rt_err_t at32_control(struct rt_serial_device *serial, int cmd, void *arg
         break;
 #ifdef RT_SERIAL_USING_DMA
     case RT_DEVICE_CTRL_CONFIG:
+        if ((ctrl_arg != RT_DEVICE_FLAG_DMA_RX || !instance->dma_rx) &&
+            (ctrl_arg != RT_DEVICE_FLAG_DMA_TX || !instance->dma_tx))
+            return -RT_EINVAL;
         at32_dma_config(serial, ctrl_arg);
         break;
 #endif
@@ -267,8 +273,9 @@ static void _uart_dma_receive(struct at32_uart *instance, rt_uint8_t *buffer, rt
     /* enable usart interrupt */
     usart_interrupt_enable(instance->uart_x, USART_PERR_INT, TRUE);
     usart_interrupt_enable(instance->uart_x, USART_IDLE_INT, TRUE);
-    /* enable transmit complete interrupt */
-    dma_interrupt_enable(dma_channel, DMA_FDT_INT, TRUE);
+    /* Half-transfer keeps a continuous stream observable without an IDLE gap. */
+    instance->last_index = 0;
+    dma_interrupt_enable(dma_channel, DMA_HDT_INT | DMA_FDT_INT, TRUE);
     /* enable dma receive */
     usart_dma_receiver_enable(instance->uart_x, TRUE);
 
@@ -367,9 +374,9 @@ static void at32_dma_config(struct rt_serial_device *serial, rt_ubase_t flag)
         _uart_dma_receive(instance, rx_fifo->buffer, serial->config.bufsz);
     }
 
-    /* dma irq should set in dma tx mode, priority 1 to avoid blocking TMR1 (IMU) */
+    /* Serialize IDLE and DMA progress. TMR1 at priority 0 can still preempt. */
     nvic_irq_enable(dma_config->dma_irqn, 1, 0);
-    nvic_irq_enable(instance->irqn, 2, 0);
+    nvic_irq_enable(instance->irqn, 1, 0);
 }
 
 static rt_ssize_t at32_dma_transmit(struct rt_serial_device *serial, rt_uint8_t *buf, rt_size_t size, int direction)
@@ -406,44 +413,39 @@ static const struct rt_uart_ops at32_uart_ops = {
 };
 
 #ifdef RT_SERIAL_USING_DMA
+/* IDLE, half and complete events may refer to the same bytes. Account
+ * from one circular DMA cursor, including a delayed IRQ after wrap. */
+static rt_size_t uart_rx_delta(rt_size_t size, rt_size_t remaining,
+                              rt_size_t *last, rt_bool_t full_cycle)
+{
+    if (!size || remaining > size) return 0;
+    rt_size_t pos = remaining ? size - remaining : 0;
+    rt_size_t len = pos >= *last ? pos - *last : size - *last + pos;
+    *last = pos;
+    return (!len && full_cycle) ? size : len;
+}
+
+static void uart_dma_rx_progress(struct at32_uart *instance, rt_bool_t idle)
+{
+    struct dma_config *dma = instance->dma_rx;
+    struct rt_serial_device *serial = &instance->serial;
+    if (!dma || !dma->dma_x || !dma->channel_index) return;
+    rt_uint32_t mask = (DMA_FDT_FLAG | DMA_HDT_FLAG) << (4U * (dma->channel_index - 1U));
+    rt_uint32_t flags = dma->dma_x->sts & mask;
+    if (flags) dma->dma_x->clr = flags;
+    if ((!flags && !idle) || !serial->serial_rx) return;
+
+    rt_size_t received = uart_rx_delta(serial->config.bufsz,
+                                      dma_data_number_get(dma->dma_channel),
+                                      &instance->last_index, flags == mask);
+    if (received)
+        rt_hw_serial_isr(serial, RT_SERIAL_EVENT_RX_DMADONE | (received << 8));
+}
+
 void dma_rx_isr(struct rt_serial_device *serial)
 {
-    volatile rt_uint32_t reg_sts = 0, index = 0;
-    rt_size_t            recv_total_index, recv_len;
-    rt_base_t            level;
-    struct at32_uart    *instance;
     RT_ASSERT(serial != RT_NULL);
-
-    instance = rt_container_of(serial, struct at32_uart, serial);
-    RT_ASSERT(instance != RT_NULL);
-
-    reg_sts = instance->dma_rx->dma_x->sts;
-    index   = instance->dma_rx->channel_index;
-
-    if (((reg_sts & (DMA_FDT_FLAG << (4 * (index - 1)))) != RESET) ||
-        ((reg_sts & (DMA_HDT_FLAG << (4 * (index - 1)))) != RESET))
-    {
-        /* clear dma flag */
-        instance->dma_rx->dma_x->clr |= (rt_uint32_t)(DMA_FDT_FLAG << (4 * (index - 1))) | (DMA_HDT_FLAG << (4 * (index - 1)));
-
-        level            = rt_hw_interrupt_disable();
-        recv_total_index = serial->config.bufsz - dma_data_number_get(instance->dma_rx->dma_channel);
-        if (recv_total_index == 0)
-        {
-            recv_len = serial->config.bufsz - instance->last_index;
-        }
-        else
-        {
-            recv_len = recv_total_index - instance->last_index;
-        }
-        instance->last_index = recv_total_index;
-        rt_hw_interrupt_enable(level);
-
-        if (recv_len)
-        {
-            rt_hw_serial_isr(serial, RT_SERIAL_EVENT_RX_DMADONE | (recv_len << 8));
-        }
-    }
+    uart_dma_rx_progress(rt_container_of(serial, struct at32_uart, serial), RT_FALSE);
 }
 
 void dma_tx_isr(struct rt_serial_device *serial)
@@ -457,6 +459,7 @@ void dma_tx_isr(struct rt_serial_device *serial)
     instance = rt_container_of(serial, struct at32_uart, serial);
     RT_ASSERT(instance != RT_NULL);
 
+    if (!instance->dma_tx) return;
     reg_sts = instance->dma_tx->dma_x->sts;
     index   = instance->dma_tx->channel_index;
 
@@ -465,7 +468,7 @@ void dma_tx_isr(struct rt_serial_device *serial)
         /* mark dma flag */
         instance->dma_tx->dma_done = RT_TRUE;
         /* clear dma flag */
-        instance->dma_tx->dma_x->clr |= (rt_uint32_t)(DMA_FDT_FLAG << (4 * (index - 1)));
+        instance->dma_tx->dma_x->clr = (rt_uint32_t)(DMA_FDT_FLAG << (4 * (index - 1)));
         /* disable dma tx channel */
         dma_channel_enable(instance->dma_tx->dma_channel, FALSE);
 
@@ -483,49 +486,37 @@ void dma_tx_isr(struct rt_serial_device *serial)
 
 static void usart_isr(struct rt_serial_device *serial)
 {
-    struct at32_uart *instance;
-#ifdef RT_SERIAL_USING_DMA
-    rt_size_t recv_total_index, recv_len;
-    rt_base_t level;
-#endif
     RT_ASSERT(serial != RT_NULL);
+    struct at32_uart *instance = rt_container_of(serial, struct at32_uart, serial);
+    usart_type *uart = instance->uart_x;
 
-    instance = rt_container_of(serial, struct at32_uart, serial);
-    RT_ASSERT(instance != RT_NULL);
-
-    if (usart_flag_get(instance->uart_x, USART_RDBF_FLAG) != RESET)
+    /* Never consume the DMA stream through the interrupt-mode RX FIFO.
+     * Test enabled sources, not a stale IDLE bit on UART2/UART3. */
+    if (usart_interrupt_flag_get(uart, USART_RDBF_FLAG) != RESET)
     {
-        rt_hw_serial_isr(serial, RT_SERIAL_EVENT_RX_IND);
+        if (serial->serial_rx)
+            rt_hw_serial_isr(serial, RT_SERIAL_EVENT_RX_IND);
+        else
+            (void)usart_data_receive(uart);
     }
 #ifdef RT_SERIAL_USING_DMA
-    else if (usart_flag_get(instance->uart_x, USART_IDLEF_FLAG) != RESET)
+    else if (usart_interrupt_flag_get(uart, USART_IDLEF_FLAG) != RESET)
     {
-        /* clear idle flag */
-        usart_data_receive(instance->uart_x);
-
-        level                = rt_hw_interrupt_disable();
-        recv_total_index     = serial->config.bufsz - dma_data_number_get(instance->dma_rx->dma_channel);
-        recv_len             = recv_total_index - instance->last_index;
-        instance->last_index = recv_total_index;
-        rt_hw_interrupt_enable(level);
-
-        if (recv_len)
-        {
-            rt_hw_serial_isr(serial, RT_SERIAL_EVENT_RX_DMADONE | (recv_len << 8));
-        }
+        (void)usart_data_receive(uart);
+        uart_dma_rx_progress(instance, RT_TRUE);
     }
 #endif
+    else if (usart_flag_get(uart, USART_ROERR_FLAG | USART_PERR_FLAG |
+                                    USART_NERR_FLAG | USART_FERR_FLAG) != RESET)
+    {
+        (void)usart_data_receive(uart);
+    }
     else
     {
-        if (usart_flag_get(instance->uart_x, USART_CTSCF_FLAG) != RESET)
-        {
-            usart_flag_clear(instance->uart_x, USART_CTSCF_FLAG);
-        }
-
-        if (usart_flag_get(instance->uart_x, USART_BFF_FLAG) != RESET)
-        {
-            usart_flag_clear(instance->uart_x, USART_BFF_FLAG);
-        }
+        if (usart_flag_get(uart, USART_CTSCF_FLAG) != RESET)
+            usart_flag_clear(uart, USART_CTSCF_FLAG);
+        if (usart_flag_get(uart, USART_BFF_FLAG) != RESET)
+            usart_flag_clear(uart, USART_BFF_FLAG);
     }
 }
 
@@ -870,18 +861,14 @@ void UART3_2_TX_RX_DMA_IRQHandler(void)
 #endif
 
 #if defined(RT_SERIAL_USING_DMA)
-static void _dma_base_channel_check(struct at32_uart *instance)
+static void _dma_base_channel_check(struct dma_config *dma)
 {
-    dma_channel_type *rx_channel = instance->dma_rx->dma_channel;
-    dma_channel_type *tx_channel = instance->dma_tx->dma_channel;
-
-    instance->dma_rx->dma_done      = RT_TRUE;
-    instance->dma_rx->dma_x         = (dma_type *)((rt_uint32_t)rx_channel & ~0xFF);
-    instance->dma_rx->channel_index = ((((rt_uint32_t)rx_channel & 0xFF) - 8) / 0x14) + 1;
-
-    instance->dma_tx->dma_done      = RT_TRUE;
-    instance->dma_tx->dma_x         = (dma_type *)((rt_uint32_t)tx_channel & ~0xFF);
-    instance->dma_tx->channel_index = ((((rt_uint32_t)tx_channel & 0xFF) - 8) / 0x14) + 1;
+    /* DMA is optional independently per port and direction. */
+    if (!dma || !dma->dma_channel) return;
+    rt_ubase_t address = (rt_ubase_t)dma->dma_channel;
+    dma->dma_done = RT_TRUE;
+    dma->dma_x = (dma_type *)(address & ~(rt_ubase_t)0xffU);
+    dma->channel_index = (((address & 0xffU) - 8U) / 0x14U) + 1U;
 }
 #endif
 
@@ -1018,7 +1005,8 @@ int rt_hw_usart_init(void)
 
 #if defined(RT_SERIAL_USING_DMA)
         /* search dma base and channel index */
-        _dma_base_channel_check(&uart_config[index]);
+        _dma_base_channel_check(uart_config[index].dma_rx);
+        _dma_base_channel_check(uart_config[index].dma_tx);
 #endif
         /* register uart device */
         result = rt_hw_serial_register(&uart_config[index].serial,

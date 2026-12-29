@@ -342,7 +342,7 @@ extern "C"
 /**
  * sdio paremeters
  */
-#define NULL              0
+
 #define SDIO_STATIC_FLAGS ((uint32_t)0x000005FF)
 #define SDIO_CMD0TIMEOUT  ((uint32_t)0x00010000)
 #define SDIO_DATATIMEOUT  ((uint32_t)0xFFFFFFFF)
@@ -510,8 +510,8 @@ extern "C"
     sd_error_status_type sd_irq_service(void);
     void                 sd_dma_config(uint32_t *mbuf, uint32_t buf_size, dma_dir_type dir);
 
-    uint8_t              is_sector_safe(uint32_t sector);
-    uint32_t             get_safe_test_sector(void);
+    uint8_t              sd_is_sector_safe(uint32_t sector);
+    uint32_t             sd_get_safe_test_sector(void);
     sd_error_status_type sd_safe_block_write(const uint8_t *buf, uint32_t sector);
     sd_error_status_type sd_safe_block_read(uint8_t *buf, uint32_t sector);
     sd_error_status_type sd_safe_multi_write(const uint8_t *buf, uint32_t start_sector, uint32_t count);

@@ -1,3 +1,5 @@
+// Destructive sector writes require a separate, disposable test card.
+#if defined(MOON_SD_BENCH) && defined(MOON_DESTRUCTIVE_SD_TEST)
 /**
  * @file sdcard_test.c
  * @brief SD卡测试程序 - 使用安全读写API
@@ -347,3 +349,4 @@ MSH_CMD_EXPORT(sdcard_test_start, "Start SD card test");
 
 // 自动启动测试（取消注释以自动运行）
 // INIT_APP_EXPORT(sdcard_test_start);
+#endif

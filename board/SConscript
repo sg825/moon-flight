@@ -16,6 +16,12 @@ path = [cwd]
 path += [cwd + '/inc']
 path += [cwd + '/WorkBench_Config/project/inc']
 
-CPPDEFINES = ['AT32F435VGT7']
+CPPDEFINES = ['AT32F435RGT7']
+if os.getenv("MOON_SD_BENCH") == "1":
+    CPPDEFINES.append("MOON_SD_BENCH")
+telemetry = os.getenv('MOON_TELEMETRY', 'ano')
+if telemetry not in ('ano', 'mixed', 'text'):
+    raise ValueError('MOON_TELEMETRY must be ano, mixed or text')
+CPPDEFINES += [('MOON_BINARY', int(telemetry != 'text')), ('MOON_TEXT', int(telemetry != 'ano'))]
 group = DefineGroup('Drivers', src, depend = [''], CPPPATH = path, CPPDEFINES = CPPDEFINES)
 Return('group')

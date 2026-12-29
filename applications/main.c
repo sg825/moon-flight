@@ -9,17 +9,23 @@
 #include <rtdevice.h>
 #include <rtthread.h>
 
+#ifdef MOON_SD_BENCH
+int main(void)
+{
+    rt_kprintf("SD bench only. Flight control, GPS and LED disabled.\n");
+    return 0;
+}
+#else
 /* defined the led1 pin: pc2 */
 #define LED1_PIN GET_PIN(C, 2)
-rt_uint32_t speed = 100;
-
-uint16_t imu_cnt = 0;
-uint16_t pid_cnt = 0;
+static volatile rt_uint32_t speed = 100;
 
 void flight_init_entry(void *parameter)
 {
-    flight_init();
-    speed = 500;
+    if (flight_init())
+        speed = 500;
+    else
+        rt_kprintf("[FC] Startup failed. Motor control disabled.\n");
 }
 
 int main(void)
@@ -28,7 +34,8 @@ int main(void)
     rt_pin_mode(LED1_PIN, PIN_MODE_OUTPUT);
 
     rt_thread_t flight_init_thread = rt_thread_create("flight_init", flight_init_entry, NULL, 2048, 5, 10);
-    rt_thread_startup(flight_init_thread);
+    if (!flight_init_thread || rt_thread_startup(flight_init_thread) != RT_EOK)
+        rt_kprintf("[FC] Cannot start initialization thread\n");
 
     while (1)
     {
@@ -39,3 +46,4 @@ int main(void)
         rt_thread_mdelay(speed);
     }
 }
+#endif

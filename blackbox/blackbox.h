@@ -132,6 +132,9 @@ void bb_storage_register(bbStorageOps_t *ops);
  * @brief 初始化Blackbox
  */
 void bb_init(void);
+void bb_flush(void);
+bool bb_is_open(void);
+int32_t bb_get_log_number(void);
 
 /**
  * @brief 打开日志

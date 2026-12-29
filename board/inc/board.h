@@ -22,8 +22,8 @@ extern "C" {
 #endif
 
 #define AT32_FLASH_START_ADRESS         ((uint32_t)0x08000000)
-#define FLASH_PAGE_SIZE                 (4 * 1024)
-#define AT32_FLASH_SIZE                 (4032 * 1024)
+#define FLASH_PAGE_SIZE                 (2 * 1024)
+#define AT32_FLASH_SIZE                 (1024 * 1024)
 #define AT32_FLASH_END_ADDRESS          ((uint32_t)(AT32_FLASH_START_ADRESS + AT32_FLASH_SIZE))
 
 /* internal sram memory size[kbytes] <384>, default: 384*/

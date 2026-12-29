@@ -22,8 +22,8 @@
 #define DSHOT600_PSC       1U         // 预分频值=1
 
 // DShot600 脉宽定义（基于ARR=239）
-#define DSHOT600_BIT_1_CCR 160U // 逻辑1脉宽=75% (240*0.75)
-#define DSHOT600_BIT_0_CCR 80U  // 逻辑0脉宽=37.5% (240*0.375)
+#define DSHOT600_BIT_1_CCR 160U // 逻辑1脉宽=66.7% (160/240)
+#define DSHOT600_BIT_0_CCR 80U  // 逻辑0脉宽=33.3% (80/240)
 
 // DShot数据包参数
 #define DSHOT_PACKET_LENGTH 16U   // DShot数据包长度=16bit
@@ -104,6 +104,8 @@ void dshot600_send_packet(dshot_channel_e channel, uint16_t value);
 
 // 停止电机（发送0命令）
 void dshot600_motor_stop(dshot_channel_e channel);
+
+void dshot600_beeper(dshot_channel_e channel, uint8_t beep_type);
 
 // 设置旋转方向
 void dshot600_set_rotation_direction(dshot_channel_e channel, uint8_t direction);
