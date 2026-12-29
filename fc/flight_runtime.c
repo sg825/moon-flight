@@ -1,4 +1,7 @@
 #include "flight_control.h"
+#define FC_SCHEDULE_CONSTANTS_ONLY
+#include "flight_schedule.h"
+#include "ano_data.h"
 #include "at32f435_437.h"
 #include "dshot600.h"
 #include "elrs.h"
@@ -6,12 +9,30 @@
 #include "position_ekf.h"
 #include "position_init.h"
 #include <math.h>
+#include <rthw.h>
 #include <rtthread.h>
+
+#define CONTROL_TIMER_HZ 8000U
 
 position_ekf_t g_position_ekf;
 static rt_sem_t control_sem;
 static volatile bool pending;
+static volatile uint32_t pending_cycles;
 static volatile uint32_t missed, max_cycles, bad_samples, timeouts, late_wakes;
+static volatile uint32_t wake_max, jitter_max, response_max, over_budget;
+static volatile bool imu_valid;
+static volatile rt_tick_t imu_sample_tick;
+static volatile uint32_t imu_sample_missed;
+
+bool flight_imu_fresh(void)
+{
+    // ISR 检测到漏拍后即失效，即使控制线程尚未处理这次异常。
+    rt_base_t level = rt_hw_interrupt_disable();
+    const bool valid = imu_valid && imu_sample_missed == missed;
+    const rt_tick_t age = rt_tick_get() - imu_sample_tick;
+    rt_hw_interrupt_enable(level);
+    return valid && age < rt_tick_from_millisecond(10);
+}
 
 // 六轴 IMU 的相对偏航不能充当真北航向。由有绝对航向源的板级实现覆盖。
 rt_weak bool flight_heading_deg(float *heading)
@@ -20,13 +41,14 @@ rt_weak bool flight_heading_deg(float *heading)
     return false;
 }
 
-void flight_timer_tick(void)
+void flight_timer_tick(uint32_t irq_cycles)
 {
-    // 若上一拍尚未消费，只保留一次唤醒，防止拿同一个样本反复积分。
+    // 仅保留一次唤醒及首次触发的时刻，不能让后续溢出掩盖排队延迟。
     if (pending)
         ++missed;
     else if (control_sem != RT_NULL)
     {
+        pending_cycles = irq_cycles;
         pending = true;
         if (rt_sem_release(control_sem) != RT_EOK)
         {
@@ -66,12 +88,14 @@ static void flight_control_thread_entry(void *parameter)
     unsigned phase = 0;
     uint32_t previous_missed = 0, last_start = 0;
     bool have_start = false;
-    const uint32_t max_gap = SystemCoreClock / 4000U; // 两个 8 kHz 周期
+    const uint32_t period = SystemCoreClock / CONTROL_TIMER_HZ;
+    const int32_t timeout = (int32_t)rt_tick_from_millisecond(5);
     for (;;)
     {
         // 8 kHz 触发中断停止时，线程仍有机会发送停机指令。
-        if (rt_sem_take(control_sem, rt_tick_from_millisecond(5)) != RT_EOK)
+        if (rt_sem_take(control_sem, timeout) != RT_EOK)
         {
+            imu_valid = false;
             ++timeouts;
             have_start = false;
             flight_control_inhibit(fc);
@@ -79,15 +103,33 @@ static void flight_control_thread_entry(void *parameter)
             phase = 0;
             continue;
         }
+        // 单核上成对取出时间戳和漏拍数，再允许 ISR 发布下一拍。
+        rt_base_t level = rt_hw_interrupt_disable();
+        const uint32_t start = DWT->CYCCNT;
+        const uint32_t irq_cycles = pending_cycles;
+        const uint32_t lost = missed;
         pending = false;
-        uint32_t start = DWT->CYCCNT;
-        uint32_t lost = missed;
+        rt_hw_interrupt_enable(level);
+
+        const uint32_t wake = start - irq_cycles;
+        if (wake > wake_max)
+            wake_max = wake;
+        const uint32_t gap = start - last_start;
+        if (have_start)
+        {
+            const uint32_t jitter = gap > period ? gap - period : period - gap;
+            if (jitter > jitter_max)
+                jitter_max = jitter;
+        }
         // 即使关中断导致多个溢出合为一次，也能检测到迟到的唤醒。
-        bool late = have_start && (uint32_t)(start - last_start) >= max_gap;
+        bool late = have_start && gap >= 2U * period;
         if (late)
             ++late_wakes;
         have_start = true;
         last_start = start;
+        // 采集和融合可能改写全局数据。仅在两步均成功后才重新发布。
+        imu_valid = false;
+        const rt_tick_t sample_tick = rt_tick_get();
         bool ok = !late && lost == previous_missed && IMU_Prepare_Data();
         previous_missed = lost;
         if (ok)
@@ -103,25 +145,39 @@ static void flight_control_thread_entry(void *parameter)
             send_motors(fc);
             phase = 0;
         }
-        else if (++phase == 2)
+        else
         {
-            phase = 0;
-            control_step(fc);
+            imu_sample_tick = sample_tick;
+            imu_sample_missed = lost;
+            imu_valid = true;
+            if (++phase == 2)
+            {
+                phase = 0;
+                control_step(fc);
+            }
         }
-        uint32_t elapsed = DWT->CYCCNT - start;
+        // 无符号减法允许 CYCCNT 回绕。超预算按 ISR 入口至本拍处理结束统计。
+        const uint32_t end = DWT->CYCCNT;
+        const uint32_t elapsed = end - start;
+        const uint32_t response = end - irq_cycles;
         if (elapsed > max_cycles)
             max_cycles = elapsed;
+        if (response > response_max)
+            response_max = response;
+        if (response > period)
+            ++over_budget;
     }
 }
 
 bool flight_control_start(void)
 {
+    imu_valid = false;
     flight_control_init(&g_flight_control);
     control_sem = rt_sem_create("ctrl", 0, RT_IPC_FLAG_PRIO);
     if (!control_sem)
         return false;
     rt_thread_t thread = rt_thread_create("fc", flight_control_thread_entry,
-                                           &g_flight_control, 3072, 11, 10);
+                                           &g_flight_control, 3072, FC_PRIORITY_CONTROL, FC_SLICE_TICKS);
     if (thread && rt_thread_startup(thread) == RT_EOK)
         return true;
     if (thread)
@@ -133,15 +189,29 @@ bool flight_control_start(void)
 
 static void fc_status(void)
 {
+    // 快照完成后立即恢复中断，所有格式化和控制台 I/O 都在临界区之外。
+    rt_base_t level = rt_hw_interrupt_disable();
+    const int armed = g_flight_control.armed, mode = g_flight_control.mode;
+    const int nav = g_flight_control.ekf_ready, heading = g_flight_control.heading_valid;
+    const int blocked = g_flight_control.hold_inhibited;
+    const unsigned runtime = max_cycles, dropped = missed, rejected = bad_samples;
+    const unsigned expired = timeouts, late = late_wakes;
+    const unsigned wake = wake_max, jitter = jitter_max, response = response_max, over = over_budget;
+    rt_hw_interrupt_enable(level);
     rt_kprintf("armed=%d mode=%d nav=%d heading=%d hold_blocked=%d\n",
-               g_flight_control.armed, g_flight_control.mode, g_flight_control.ekf_ready,
-               g_flight_control.heading_valid, g_flight_control.hold_inhibited);
-    rt_kprintf("max_cycles=%u missed=%u rejected=%u timer_timeouts=%u late=%u\n",
-               (unsigned)max_cycles, (unsigned)missed, (unsigned)bad_samples, (unsigned)timeouts, (unsigned)late_wakes);
+               armed, mode, nav, heading, blocked);
+    rt_kprintf("max_cycles=%u missed=%u rejected=%u\n", runtime, dropped, rejected);
+    rt_kprintf("timer_timeouts=%u late=%u\n", expired, late);
+    rt_kprintf("period_cycles=%u wake_max=%u jitter_max=%u response_max=%u\n",
+               (unsigned)(SystemCoreClock / CONTROL_TIMER_HZ), wake, jitter, response);
+    rt_kprintf("over_budget=%u rx_missed=%u nav_missed=%u\n",
+               over, (unsigned)fc_schedule_rx_missed(), (unsigned)fc_schedule_nav_missed());
+    rt_kprintf("telemetry_missed=%u telemetry_errors=%u\n",
+               (unsigned)fc_schedule_telemetry_missed(), (unsigned)fc_telemetry_errors());
 #ifdef MOON_IO_ERROR_COUNTERS
     extern volatile rt_uint32_t moon_serial_overflow_count, moon_spi_error_count;
     rt_kprintf("uart_overflows=%u spi_errors=%u\n",
                (unsigned)moon_serial_overflow_count, (unsigned)moon_spi_error_count);
 #endif
 }
-MSH_CMD_EXPORT(fc_status, Show flight state and worst processing time in CPU cycles);
+MSH_CMD_EXPORT(fc_status, Show flight state and scheduling diagnostics in CPU cycles);

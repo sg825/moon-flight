@@ -2,6 +2,7 @@
 #define _ANO_DATA_H
 
 #include <rtthread.h>
+#include <stdint.h>
 
 // 与地面站共用 UART3。允许单独覆盖任一功能码，发送和打印互不依赖。
 #ifndef MOON_BINARY
@@ -39,6 +40,8 @@
 #endif
 
 int ano_update_init(void);
+uint32_t fc_telemetry_errors(void);
+void ano_send_text(const char *text, int length, unsigned capacity);
 void ANO_DT_Send_Euler_Angles(float A, float B, float C);
 void ANO_DT_Send_IMU_RawData(int16_t Ax, int16_t Ay, int16_t Az, int16_t Gx, int16_t Gy, int16_t Gz, uint8_t SHOCK_STA);
 void ANO_DT_Send_Att_RawData(float V0, float V1, float V2, float V3);

@@ -164,6 +164,8 @@ void flight_control_inhibit(flight_control_t *fc);
 void flight_control_switches(flight_control_t *fc, bool valid, int16_t arm, int16_t mode);
 uint16_t flight_motor_command(float value, bool armed);
 bool flight_control_start(void);
+// 遥测在同一调度临界区内检查此标志并复制数据。仅最近一次成功且未满 10 ms 有效。
+bool flight_imu_fresh(void);
 bool flight_heading_deg(float *heading);
 extern float rate_limit_max;
 

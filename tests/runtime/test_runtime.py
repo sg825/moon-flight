@@ -5,11 +5,11 @@ import subprocess
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
-paths = ["fc", "rx", "flight", "navigation", "driver/gps", "driver/baro", "driver/dshot"]
+paths = ["fc", "rx", "flight", "navigation", "communication", "driver/gps", "driver/baro", "driver/dshot"]
 
 with TemporaryDirectory(dir=here, prefix="build-") as temp:
     work = Path(temp)
-    for header in ("rtthread", "rtdevice", "drv_gpio", "drv_spi", "at32f435_437",
+    for header in ("rtthread", "rtdevice", "rthw", "drv_gpio", "drv_spi", "at32f435_437",
                    "at32f435_437_wk_config", "at32f435_437_conf"):
         (work / f"{header}.h").write_text('#pragma once\n#include "mock_platform.h"\n', encoding="ascii")
     subprocess.run([

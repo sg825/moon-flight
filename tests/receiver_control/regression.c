@@ -2,6 +2,8 @@
  * Stubs below only supply RT-Thread, byte input and time. No hardware is used. */
 #include "elrs.h"
 #include "flight_control.h"
+#include "flight_schedule.h"
+#include <setjmp.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,15 +21,30 @@ static uint8_t fifo[512], frame[26];
 static size_t queued;
 static elrsDev_t rx;
 static flight_control_t fc;
+static void (*rx_worker)(void *);
+static jmp_buf rx_exit;
+static bool check_schedule;
+static unsigned rx_polls;
 
 void rt_enter_critical(void) { CHECK(lock_depth == 0); ++lock_depth; }
 void rt_exit_critical(void) { CHECK(lock_depth == 1); --lock_depth; }
 uint32_t rt_tick_get_millisecond(void) { return now; }
-void rt_thread_mdelay(int ms) { (void)ms; }
+rt_tick_t rt_tick_get(void) { return now; }
+rt_tick_t rt_tick_from_millisecond(int32_t ms) { return (rt_tick_t)ms; }
+int rt_thread_delay(rt_tick_t ticks) { now += ticks; return RT_EOK; }
+int rt_thread_delay_until(rt_tick_t *previous, rt_tick_t increment)
+{
+    CHECK(check_schedule && increment == 2 && now - *previous < increment);
+    *previous += increment;
+    now = *previous;
+    return RT_EOK;
+}
 rt_thread_t rt_thread_create(const char *name, void (*entry)(void *), void *arg,
                              int stack, int prio, int tick)
 {
-    (void)name; (void)entry; (void)stack; (void)prio; (void)tick;
+    (void)name; (void)stack;
+    CHECK(prio == FC_PRIORITY_RX && tick == FC_SLICE_TICKS);
+    rx_worker = entry;
     return arg;
 }
 int rt_thread_startup(rt_thread_t thread) { CHECK(thread != NULL); return RT_EOK; }
@@ -49,6 +66,14 @@ void rt_device_close(rt_device_t dev) { (void)dev; }
 rt_ssize_t rt_device_read(rt_device_t dev, int offset, void *dst, size_t len)
 {
     CHECK(dev == fifo && offset == 0 && !lock_depth);
+    if (check_schedule)
+    {
+        static const uint32_t expected[] = {100,102,104,112,114};
+        CHECK(rx_polls < sizeof(expected) / sizeof(expected[0]) && now == expected[rx_polls]);
+        if (++rx_polls == 5)
+            longjmp(rx_exit,1);
+        now += rx_polls == 3 ? 7U : 1U;
+    }
     if (fail_read)
         return -1;
     size_t n = queued < len ? queued : len;
@@ -458,5 +483,12 @@ int main(void)
     hold_checks();
     parse_checks();
     CHECK(!lock_depth && !queued);
+    now = 100;
+    fail_read = false;
+    check_schedule = true;
+    if (setjmp(rx_exit) == 0)
+        rx_worker(&g_elrs_receiver);
+    CHECK(rx_polls == 5 && fc_schedule_rx_missed() == 3);
+    puts("PASS receiver thread 2 ms phase, overrun skip and missed counter");
     return 0;
 }

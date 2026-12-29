@@ -236,10 +236,31 @@ static int at32_putc(struct rt_serial_device *serial, char ch)
     instance = rt_container_of(serial, struct at32_uart, serial);
     RT_ASSERT(instance != RT_NULL);
 
-    usart_data_transmit(instance->uart_x, (uint8_t)ch);
+    /* The console is also used early at boot and from exception handlers.
+     * Bound both waits even if the tick or cycle counter is stopped. Never
+     * mask interrupts for the duration of a UART character. */
+    uint32_t start = DWT->CYCCNT;
+    uint32_t budget = SystemCoreClock / 500U; /* 2 ms at the configured baud rates */
+    uint32_t spins = 120000U;
+    for (;;)
+    {
+        if (usart_flag_get(instance->uart_x, USART_TDBE_FLAG) != RESET)
+        {
+            rt_base_t key = rt_hw_interrupt_disable();
+            if (usart_flag_get(instance->uart_x, USART_TDBE_FLAG) != RESET)
+            {
+                usart_data_transmit(instance->uart_x, (uint8_t)ch);
+                rt_hw_interrupt_enable(key);
+                break;
+            }
+            rt_hw_interrupt_enable(key);
+        }
+        if (!--spins || (uint32_t)(DWT->CYCCNT - start) >= budget)
+            return -1;
+    }
     while (usart_flag_get(instance->uart_x, USART_TDC_FLAG) == RESET)
-        ;
-
+        if (!--spins || (uint32_t)(DWT->CYCCNT - start) >= budget)
+            return -1;
     return 1;
 }
 

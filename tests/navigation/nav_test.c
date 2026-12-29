@@ -187,5 +187,12 @@ int main(void)
     test_ubx();
     test_ekf();
     test_snapshot();
+    uart_error = 0;
+    test_schedule = 1;
+    clock_ms = 100;
+    if (setjmp(nav_exit) == 0)
+        position_thread_entry(NULL);
+    assert(nav_polls == 5 && fc_schedule_nav_missed() == 2);
+    puts("PASS navigation thread 5 ms phase, overrun skip and missed counter");
     return 0;
 }

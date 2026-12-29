@@ -43,6 +43,19 @@ struct dma_config {void *dma_channel; dma_type *dma_x; int channel_index, dma_do
 struct rt_serial_device {struct {unsigned bufsz;} config; void *serial_rx;};
 struct at32_uart {usart_type *uart_x; struct dma_config *dma_rx; size_t last_index; struct rt_serial_device serial;};
 static unsigned remaining, received, interrupt_rx;
+#define USART_TDBE_FLAG 256
+#define USART_TDC_FLAG 512
+#define SystemCoreClock 288000000U
+static struct { uint32_t CYCCNT; } mock_time;
+#define DWT (&mock_time)
+typedef int rt_base_t;
+static int masked, tx_count, tx_byte;
+static int rt_hw_interrupt_disable(void) { assert(!masked); masked=1; return 0; }
+static void rt_hw_interrupt_enable(int key) { assert(!key && masked); masked=0; }
+static void usart_data_transmit(usart_type *u, uint8_t ch) {
+    assert(masked && (u->flags & USART_TDBE_FLAG));
+    ++tx_count; tx_byte=ch;
+}
 static int usart_interrupt_flag_get(usart_type *u, int f) { return u->flags & u->enabled & f; }
 static int usart_flag_get(usart_type *u, int f) { return u->flags & f; }
 static void usart_flag_clear(usart_type *u, int f) { u->flags &= ~f; }
@@ -54,6 +67,7 @@ static void rt_hw_serial_isr(struct rt_serial_device *s, unsigned evt) {
     received+=evt>>8;
 }
 """
+test += part("static int at32_putc(", "static int at32_getc(")
 test += part("static void _dma_base_channel_check(", "#endif")
 test += part("static rt_size_t uart_rx_delta(", "void dma_tx_isr(")
 test += part("static void usart_isr(", "#ifdef BSP_USING_UART1")
@@ -68,6 +82,13 @@ int main(void) {
     puts("PASS disabled DMA, RX-only channel 7");
     usart_type u={USART_IDLEF_FLAG, USART_RDBF_FLAG};
     struct at32_uart dev={&u,NULL,0,{{512},&u}};
+    assert(at32_putc(&dev.serial,'A') < 0 && tx_count == 0 && !masked);
+    u.flags=USART_TDBE_FLAG;
+    assert(at32_putc(&dev.serial,'B') < 0 && tx_count == 1 && !masked);
+    u.flags|=USART_TDC_FLAG;
+    assert(at32_putc(&dev.serial,(char)0xff) == 1 && tx_count == 2 && tx_byte == 255 && !masked);
+    puts("PASS bounded TX before/after write when DWT stalls, IRQ state restored");
+    u.flags=USART_IDLEF_FLAG;
     usart_isr(&dev.serial);
     u.flags=USART_RDBF_FLAG;
     usart_isr(&dev.serial);

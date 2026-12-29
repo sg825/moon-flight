@@ -25,7 +25,7 @@ if args.sd_bench:
     assert not {"flight_control_start", "dshot600_send_packet", "rx_init"}.intersection(symbols)
 else:
     required = {"flight_control_start", "rx_init", "IMUupdate", "dshot600_send_packet",
-                "__fsym_fc_status", "__rt_init_cortexm_cputime_init"}
+                "__fsym_fc_status", "__fsym_fc_rates", "__rt_init_cortexm_cputime_init"}
     assert required.issubset(symbols), required.difference(symbols)
     assert not {"__fsym_blackbox_test_start", "__fsym_fatfs_test"}.intersection(symbols)
     # External IRQ 25 in the CMSIS header. Vector table also contains 16 core entries.

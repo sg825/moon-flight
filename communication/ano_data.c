@@ -9,19 +9,54 @@
 #define BYTE2(dwTemp) (*((char *)(&dwTemp) + 2))
 #define BYTE3(dwTemp) (*((char *)(&dwTemp) + 3))
 
-// RT-Thread 控制台的 STREAM 写入会将 0x0a 扩展成 CRLF，二进制帧直接走串口。
+/* 单写者为低优先级遥测线程。统计未完整发出的消息数，不逐字节重试。 */
+static volatile uint32_t tx_errors;
+
+uint32_t fc_telemetry_errors(void)
+{
+    return tx_errors;
+}
+
+static void record_error(void)
+{
+    if (tx_errors < UINT32_MAX)
+        ++tx_errors;
+}
+
+// STREAM 会将 0x0a 扩展成 CRLF。直接调用带超时的串口 putc，不锁调度器。
 static void ano_send_data(const uint8_t *buff, uint8_t len)
 {
     struct rt_serial_device *port = (struct rt_serial_device *)rt_console_get_device();
     if (!port || !port->ops || !port->ops->putc)
+    {
+        record_error();
         return;
+    }
     for (uint8_t i = 0; i < len; ++i)
         if (port->ops->putc(port, (char)buff[i]) < 0)
-            break;
+        {
+            record_error();
+            return;
+        }
+}
+
+void ano_send_text(const char *text, int length, unsigned capacity)
+{
+    if (!text || length <= 0 || (unsigned)length >= capacity || length > UINT8_MAX)
+    {
+        record_error();
+        return;
+    }
+    ano_send_data((const uint8_t *)text, (uint8_t)length);
 }
 
 void ANO_DT_Send_Euler_Angles(float A, float B, float C)
 {
+    if (!isfinite(A) || !isfinite(B) || !isfinite(C) || fabsf(A) > 180 || fabsf(B) > 180)
+    {
+        record_error();
+        return;
+    }
     uint8_t BUFF[16];
     uint8_t sumcheck = 0;
     uint8_t addcheck = 0;

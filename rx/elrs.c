@@ -1,4 +1,5 @@
 #include "elrs.h"
+#include "flight_schedule.h"
 #include <string.h>
 
 /* 420 kbaud, 8N1 最多约 42 字节/ms。一次轮询最多处理一个 DMA 缓冲区。 */
@@ -10,6 +11,12 @@
 
 elrsDev_t g_elrs_receiver;
 uint8_t rc_valid_threshold = 2;
+static fc_schedule_t rx_schedule;
+
+uint32_t fc_schedule_rx_missed(void)
+{
+    return rx_schedule.missed;
+}
 
 /* 计算 CRSF 帧校验和（从 frame[2] 开始，共 len 字节） */
 static uint8_t crsf_calc_checksum(const uint8_t *buf, uint16_t len)
@@ -190,10 +197,11 @@ static bool elrs_read_channels(elrsDev_t *dev)
 static void elrs_update_thread_entry(void *parameter)
 {
     elrsDev_t *dev = (elrsDev_t *)parameter;
+    fc_schedule_init(&rx_schedule, ELRS_POLL_MS);
     while (1)
     {
         elrs_read_channels(dev);
-        rt_thread_mdelay(ELRS_POLL_MS);
+        fc_schedule_wait(&rx_schedule);
     }
 }
 
@@ -230,7 +238,8 @@ static bool elrs_receiver_init(elrsDev_t *dev)
         return false;
     }
     dev->last_poll_ms = rt_tick_get_millisecond();
-    rt_thread_t thread = rt_thread_create("elrs", elrs_update_thread_entry, dev, 2048, 12, 10);
+    rt_thread_t thread = rt_thread_create("elrs", elrs_update_thread_entry, dev,
+                                          2048, FC_PRIORITY_RX, FC_SLICE_TICKS);
     if (!thread || rt_thread_startup(thread) != RT_EOK)
     {
         if (thread)

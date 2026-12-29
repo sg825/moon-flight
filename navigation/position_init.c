@@ -1,4 +1,5 @@
 #include "position_init.h"
+#include "flight_schedule.h"
 #include "bmp280.h"
 #include "bz121.h"
 #include "position_ekf.h"
@@ -8,6 +9,7 @@
 
 #define BARO_MAX_AGE_MS 100U
 #define GPS_READ_LIMIT 512U
+#define NAV_PERIOD_MS 5
 
 typedef struct {
     float north, east, alt;
@@ -17,6 +19,12 @@ typedef struct {
 
 static position_snapshot_t published;
 static uint32_t last_loop_ms, last_baro_ms, last_gps_sequence;
+static fc_schedule_t nav_schedule;
+
+uint32_t fc_schedule_nav_missed(void)
+{
+    return nav_schedule.missed;
+}
 
 /* 单核 AT32。临界区仅复制一次快照，不能在关中断期间执行 SPI、浮点计算或日志。 */
 static void publish_snapshot(void)
@@ -102,10 +110,11 @@ static void position_thread_entry(void *parameter)
     (void)parameter;
     rt_device_t uart = bz121_get_uart_dev();
     last_loop_ms = rt_tick_get_millisecond();
+    fc_schedule_init(&nav_schedule, NAV_PERIOD_MS);
     while (1)
     {
         position_poll(uart);
-        rt_thread_mdelay(5);
+        fc_schedule_wait(&nav_schedule);
     }
 }
 
@@ -122,7 +131,11 @@ void position_sensor_init(void)
         return;
 
     rt_thread_t thread = rt_thread_create("position", position_thread_entry,
-                                          RT_NULL, 2048, 15, 10);
+                                          RT_NULL, 2048, FC_PRIORITY_NAV, FC_SLICE_TICKS);
     if (!thread || rt_thread_startup(thread) != RT_EOK)
+    {
+        if (thread)
+            rt_thread_delete(thread);
         rt_kprintf("[NAV] Position task unavailable\n");
+    }
 }

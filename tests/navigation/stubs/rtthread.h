@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <assert.h>
 #include <string.h>
+#include <setjmp.h>
 
 #define RT_NULL NULL
 #define RT_EOK 0
@@ -18,8 +19,9 @@
 #define GPIOC 2
 #define GPIO_PINS_8 256
 #define rt_kprintf(...) ((void)0)
-#define rt_thread_create(name, entry, arg, stack, priority, ticks) ((void)&entry, 1)
+#define rt_thread_create(name, entry, arg, stack, priority, ticks) (assert((priority) == 13 && (ticks) == 5), (void)&entry, 1)
 #define rt_thread_startup(thread) 0
+#define rt_thread_delete(thread) ((void)thread)
 static int rt_hw_spi_device_attach(const char *bus, const char *name, int port, int pin)
 {
     (void)bus; (void)name; (void)port; (void)pin;
@@ -29,6 +31,7 @@ static int rt_hw_spi_device_attach(const char *bus, const char *name, int port, 
 #define rt_device_control(dev, command, config) ((void)(config), 0)
 #define rt_device_open(dev, mode) 0
 typedef int rt_thread_t;
+typedef uint32_t rt_tick_t;
 typedef int rt_ssize_t;
 typedef int rt_base_t;
 typedef void *rt_device_t;
@@ -36,6 +39,18 @@ struct serial_configure { unsigned baud_rate, data_bits, stop_bits, parity, bufs
 struct rt_spi_configuration { unsigned mode, data_width, max_hz; };
 struct rt_spi_device { int id; };
 static uint32_t clock_ms;
+static int test_schedule, nav_polls;
+static jmp_buf nav_exit;
+static rt_tick_t rt_tick_get(void) { return clock_ms; }
+static rt_tick_t rt_tick_from_millisecond(int32_t ms) { return (rt_tick_t)ms; }
+static int rt_thread_delay(rt_tick_t ticks) { clock_ms += ticks; return RT_EOK; }
+static int rt_thread_delay_until(rt_tick_t *previous, rt_tick_t increment)
+{
+    assert(test_schedule && increment == 5 && clock_ms - *previous < increment);
+    *previous += increment;
+    clock_ms = *previous;
+    return RT_EOK;
+}
 static int uart_error, irq_mask;
 static uint32_t rt_tick_get_millisecond(void) { return clock_ms; }
 static void rt_thread_mdelay(uint32_t ms) { clock_ms += ms; }
@@ -50,5 +65,13 @@ static rt_device_t rt_device_find(const char *name)
 static rt_ssize_t rt_device_read(rt_device_t dev, int offset, uint8_t *buf, size_t len)
 {
     (void)dev; (void)offset; (void)buf; (void)len;
+    if (test_schedule)
+    {
+        static const uint32_t expected[] = {100,105,110,125,130};
+        assert(nav_polls < 5 && clock_ms == expected[nav_polls]);
+        if (++nav_polls == 5)
+            longjmp(nav_exit,1);
+        clock_ms += nav_polls == 3 ? 11U : 1U;
+    }
     return uart_error ? -1 : 0;
 }

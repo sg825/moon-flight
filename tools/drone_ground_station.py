@@ -1,1683 +1,565 @@
 #!/usr/bin/env python3
+"""Moon Flight ground station. Run python tools/drone_ground_station.py [--demo]."""
 
-"""
-穿越机地面站软件 V1.3 适配匿名科创ANO上位机协议
-功能：
-1. 实时姿态角显示（Roll, Pitch, Yaw）
-2. 3D姿态可视化（无人机模型实时旋转，优化精致模型）
-3. 遥控通道监控（0-8通道）
-4. 数据记录和CSV导出
-5. 传感器原始数据显示+波形显示
-6. IMU原始数据波形实时显示（加速度计+陀螺仪）
-7. 串口稳定通信+异常重连
-8. 模拟数据模式（无硬件也可测试）
-9. 完整适配匿名科创ANO飞控通信协议（帧头、校验、功能码）
-10. 新增：支持14通道遥控器（0-13通道）
-"""
-
+import math
+import re
 import sys
 import time
-import struct
-import threading
-import csv
-from collections import deque
 from datetime import datetime
-import random
 
-from decimal import Decimal, InvalidOperation
+from station_link import (
+    GPS_FIX_LABELS,
+    PID_FIELDS,
+    RATE_DEFAULTS,
+    AnoStream,
+    Periodic,
+    Recorder,
+    SerialSession,
+    ano_verify_checksum,
+    decode_rate_pid,
+    rate_commands,
+    rate_packet,
+)
+from station_model import Telemetry
 
-# 0x30 的定位类型直接沿用 UBX-NAV-PVT fixType。
-GPS_FIX_LABELS = {0: "无定位", 1: "航位推算", 2: "2D定位", 3: "3D定位",
-                  4: "GNSS+推算", 5: "仅授时"}
-RATE_DEFAULTS = (0.0017, 0.0017, 0.0025, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 360)
-PID_FIELDS = tuple(f"{gain}_{axis}" for gain in ("kp", "ki", "kd")
-                   for axis in ("roll", "pitch", "yaw")) + ("rate_limit",)
-
-
-def ano_verify_checksum(frame):
-    if len(frame) < 6 or frame[:2] != b'\xaa\xff' or len(frame) != frame[3] + 6:
-        return False
-    total = cumulative = 0
-    for byte in frame[:-2]:
-        total += byte
-        cumulative += total
-    return (total & 255, cumulative & 255) == (frame[-2], frame[-1])
+# Re-export the protocol helpers used by existing scripts and offline tests.
+__all__ = ["AnoStream", "DroneGroundStation", "ano_verify_checksum", "decode_rate_pid", "rate_commands"]
 
 
-class AnoStream:
-    """串口混合流。返回通过校验的 ANO 帧(bytes)及完整文本行(str)。"""
-    HEADER = b'\xaa\xff'
-    LENGTHS = {1: 13, 2: 14, 3: 7, 4: 9, 0x30: 23, 0x40: 20, 0x41: 8,
-               0xF1: 20, 0xF4: 20}
-
+class DroneGroundStation(Telemetry):
     def __init__(self):
-        self.buffer = bytearray()
-        self.text = bytearray()
-        self.wait_since = None
+        import tkinter as tk
 
-    def _drop_bad(self, count):
-        # 错帧有可能吞掉后续帧头的一部分。优先保留后续 AA FF 或末尾的 AA。
-        pos = self.buffer.find(self.HEADER, 1, count + 1)
-        if pos < 0:
-            pos = count - (count > 1 and self.buffer[count - 1] == 0xaa)
-        del self.buffer[:pos]
+        global layout
+        import station_layout as layout
 
-    def feed(self, data, now=None):
-        now = time.monotonic() if now is None else now
-        events = []
-        buf = self.buffer
-        if self.wait_since is not None and now - self.wait_since >= 0.25:
-            self._drop_bad(len(buf))
-            self.wait_since = None
-        buf.extend(data)
-        while buf:
-            header = buf.find(self.HEADER)
-            if header != 0:
-                # 只在帧外找换行。单独的 AA 可能是下一批数据的帧头。
-                end = header if header > 0 else len(buf) - (buf[-1] == 0xaa)
-                if end:
-                    self.text.extend(buf[:end])
-                    del buf[:end]
-                    lines = self.text.split(b'\n')
-                    self.text = lines.pop()[-2048:]
-                    for raw in lines:
-                        line = raw.decode('utf-8', errors='replace').strip()
-                        if line:
-                            events.append(line)
-                    self.wait_since = None
-                    continue
-            if len(buf) >= 4:
-                size = buf[3] + 6
-                # 最长已支持的载荷为 23 字节。过大的未知长度可能来自连续两个帧头。
-                if buf[3] > 64 or buf[3] != self.LENGTHS.get(buf[2], buf[3]):
-                    self._drop_bad(min(len(buf), size))
-                    self.wait_since = None
-                    continue
-                if len(buf) >= size:
-                    frame = bytes(buf[:size])
-                    if ano_verify_checksum(frame):
-                        events.append(frame)
-                        del buf[:size]
-                    else:
-                        self._drop_bad(size)
-                    self.wait_since = None
-                    continue
-            if self.wait_since is None:
-                self.wait_since = now
-            break
-        return events
-
-
-def decode_rate_pid(frame):
-    """F1 兼容百分之一精度，F4 使用万分之一。末项为整数 deg/s。"""
-    if not ano_verify_checksum(frame) or frame[2] not in (0xF1, 0xF4) or frame[3] != 20:
-        raise ValueError("PID 数据帧无效")
-    values = struct.unpack_from('<10h', frame, 4)
-    scale = 10000 if frame[2] == 0xF4 else 100
-    return tuple(v / scale for v in values[:9]) + (values[9],)
-
-
-def rate_commands(fields):
-    """发送前校验全部输入，禁止把越界值或额外命令拼进串口。"""
-    try:
-        gains = [Decimal(value.strip()) for value in fields[:9]]
-        limit = Decimal(fields[9].strip())
-    except (InvalidOperation, IndexError) as exc:
-        raise ValueError("请填写完整的数字参数") from exc
-    if any(not v.is_finite() or not 0 <= v <= Decimal('3.2767')
-           or v != v.quantize(Decimal('0.0001')) for v in gains):
-        raise ValueError("增益范围 0 至 3.2767，最多四位小数")
-    if not limit.is_finite() or not 1 <= limit <= 2000 or limit != int(limit):
-        raise ValueError("角速度上限须为 1 至 2000 的整数")
-    values = [f"{v:.4f}" for v in gains]
-    commands = [f"fc_set_rate_{k} {' '.join(values[i:i+3])}\r\n"
-                for k, i in zip(('kp', 'ki', 'kd'), (0, 3, 6))]
-    return commands + [f"fc_set_rate_limit {int(limit)}\r\n"]
-
-
-def _load_gui():
-    # 纯协议解析和离线测试不依赖图形库或串口。
-    global serial, np, plt, tk, ttk, scrolledtext, messagebox, FigureCanvasTkAgg
-    import serial
-    import numpy as np
-    import matplotlib.pyplot as plt
-    from mpl_toolkits.mplot3d import Axes3D
-    import tkinter as tk
-    from tkinter import ttk, scrolledtext, messagebox
-    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-
-    # 设置中文字体，解决中文显示问题
-    plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS']
-    plt.rcParams['axes.unicode_minus'] = False
-    # 解决matplotlib在tkinter中卡顿问题
-    plt.rcParams['figure.autolayout'] = True
-
-
-class DroneGroundStation:
-    def __init__(self):
-        _load_gui()
-        self._last_pid = None
-        # 串口配置
-        self.serial_port = None
-        self.baud_rate = 115200
-        self.is_connected = False
-        self.simulate_mode = False  # 模拟数据模式，无硬件时开启测试
-
-        # 数据缓冲区
-        self.euler_angles = {'roll': 0.0, 'pitch': 0.0, 'yaw': 0.0}
-        self.rc_channels = [1500] * 14  # 0-13通道(14通道)，遥控器中位默认1500
-        self.imu_raw = {'acc': [0, 0, 0], 'gyro': [0, 0, 0]}
-        self.quaternion = [1.0, 0.0, 0.0, 0.0]  # 四元数
-        self.shock_status = 0  # 震动状态
-        # 传感器数据（气压计、罗盘）
-        self.sensor_data = {
-            'mag': [0, 0, 0],     # 磁罗盘 X, Y, Z
-            'alt_bar': 0,          # 气压高度 (cm)
-            'temp': 0,            # 温度 (°C)
-            'bar_sta': 0,         # 气压计状态
-            'mag_sta': 0          # 罗盘状态
-        }
-
-        # GPS数据
-        self.gps_data = {
-            'fix_sta': 0,          # UBX 定位类型
-            's_num': 0,            # 卫星数量
-            'lng': 0,             # 经度 (deg * 1e7)
-            'lat': 0,             # 纬度 (deg * 1e7)
-            'alt_gps': 0,          # GPS高度 (mm)
-            'n_spe': 0,           # 北向速度 (cm/s)
-            'e_spe': 0,           # 东向速度 (cm/s)
-            'd_spe': 0,           # 下向速度 (cm/s)
-            'pdop': 0,            # 定位精度
-            'sacc': 0,           # 速度精度 (mm/s)
-            'vacc': 0              # 高度精度 (mm)
-        }
-
-        # 数据记录
-        self.data_log = []
-        self.is_recording = False
-        self.record_start_time = None
-
-        # 历史数据（使用deque替代list，避免pop(0)的O(n)问题）
-        self.max_history = 1000  # 增加历史长度以显示阶跃响应
-        self.time_history = deque(maxlen=self.max_history)
-        self.roll_history = deque(maxlen=self.max_history)
-        self.pitch_history = deque(maxlen=self.max_history)
-        self.yaw_history = deque(maxlen=self.max_history)
-        # IMU原始数据历史
-        self.acc_x_history = deque(maxlen=self.max_history)
-        self.acc_y_history = deque(maxlen=self.max_history)
-        self.acc_z_history = deque(maxlen=self.max_history)
-        self.gyro_x_history = deque(maxlen=self.max_history)
-        self.gyro_y_history = deque(maxlen=self.max_history)
-        self.gyro_z_history = deque(maxlen=self.max_history)
-        self.start_plot_time = time.time()
-
-        # 线程控制
-        self.receive_thread = None
-        self.is_thread_running = False
-
-        # 启动GUI
-        self.setup_gui()
-        self.log_message("地面站启动完成，已适配匿名科创ANO通信协议")
-        self.log_message("3D无人机模型已优化，支持完整机身、机臂、螺旋桨可视化")
-        self.log_message("已修正俯仰、横滚旋转方向，贴合实际操控直觉，抬头显示抬头、横滚方向匹配操控")
-        self.log_message("V1.2新增：IMU原始数据实时波形显示")
-
-    def setup_gui(self):
-        """设置图形用户界面，优化布局和控件样式"""
         self.root = tk.Tk()
-        self.root.title("穿越机地面站 V1.2（ANO协议版）")
-        self.root.geometry("1450x920")
-        # 窗口最小大小限制
-        self.root.minsize(1200, 800)
+        self.reset_data()
+        self.session = self.serial_port = self.recorder = None
+        self.is_connected = self.simulate_mode = self.closing = False
+        self.editing = False
+        self.pending = None
+        self.ack = False
+        self.pid_time = self.probe_start = 0
+        self.mode = "姿态"
+        self.manual = self.limit = None
+        self.current_view = ""
+        self._job = None
+        self._refresh = Periodic(1 / 30)
+        self._values = Periodic(0.1)
+        self._samples = Periodic(0.02)
+        self._metrics = Periodic(0.5)
+        self.total = self.rate = self.frame_base = 0
+        self.connected_at = self.rate_at = time.monotonic()
+        self.last_failure = 0
+        layout.build(self)
+        self.switch("main")
+        self.select_trace("姿态")
+        self.log_message("选择串口并连接，或启动模拟查看仪表。")
+        self._buttons()
+        self._job = self.root.after(10, self._pump)
 
-        # 设置中文字体
-        default_font = ('Microsoft YaHei', 9)
-        self.root.option_add('*Font', default_font)
-
-        # 主框架
-        main_frame = ttk.Frame(self.root)
-        main_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-
-        # 顶部控制栏
-        control_frame = ttk.LabelFrame(main_frame, text="串口控制 & 操作")
-        control_frame.pack(fill=tk.X, pady=(0, 10), padx=5, ipady=5)
-
-        # 串口配置区
-        ttk.Label(control_frame, text="串口号:").grid(row=0, column=0, padx=5, pady=5)
-        self.port_entry = ttk.Entry(control_frame, width=15)
-        self.port_entry.insert(0, "COM8")
-        self.port_entry.grid(row=0, column=1, padx=5, pady=5)
-
-        ttk.Label(control_frame, text="波特率:").grid(row=0, column=2, padx=5, pady=5)
-        self.baud_entry = ttk.Entry(control_frame, width=10)
-        self.baud_entry.insert(0, "115200")
-        self.baud_entry.grid(row=0, column=3, padx=5, pady=5)
-
-        # 控制按钮区
-        self.connect_btn = ttk.Button(control_frame, text="连接串口", command=self.toggle_connection)
-        self.connect_btn.grid(row=0, column=4, padx=8, pady=5)
-
-        # 已删除模拟按钮
-
-        self.record_btn = ttk.Button(control_frame, text="开始记录", command=self.toggle_recording)
-        self.record_btn.grid(row=0, column=6, padx=8, pady=5)
-
-        self.clear_btn = ttk.Button(control_frame, text="清空日志", command=self.clear_log)
-        self.clear_btn.grid(row=0, column=7, padx=8, pady=5)
-
-        # 窗口切换按钮
-        self.view_btn = ttk.Button(control_frame, text="调参窗口", command=self.toggle_view)
-        self.view_btn.grid(row=0, column=9, padx=8, pady=5)
-
-        # 状态标签
-        self.status_label = ttk.Label(control_frame, text="状态：未连接", foreground="red")
-        self.status_label.grid(row=0, column=10, padx=15, pady=5)
-
-        # 主界面容器（包含主界面和调参界面）
-        self.view_container = ttk.Frame(main_frame)
-        self.view_container.pack(fill=tk.BOTH, expand=True)
-
-        # 主界面
-        self.main_view = ttk.Frame(self.view_container)
-        # 调参界面（初始隐藏）
-        self.tune_view = ttk.Frame(self.view_container)
-
-        # 当前视图标志
-        self.current_view = "main"
-
-        # 显示主界面
-        self.show_main_view()
-
-        # 启动界面刷新定时器
-        self.root.after(50, self.update_display)
+    def switch(self, view):
+        if self.current_view:
+            self.views[self.current_view].pack_forget()
+        self.current_view = view
+        self.views[view].pack(fill="both", expand=True, padx=18)
+        layout.highlight(self.tabs, view)
+        self._values.deadline = None
+        self._refresh.deadline = None
 
     def show_main_view(self):
-        """显示主界面"""
-        self.tune_view.pack_forget()
-        self.main_view.pack(fill=tk.BOTH, expand=True)
-        self.current_view = "main"
-        self.view_btn.config(text="调参窗口")
-
-        # 如果主界面内容未初始化，则创建
-        if not hasattr(self, 'main_initialized'):
-            self.setup_main_view_content()
-            self.main_initialized = True
-
-    def setup_main_view_content(self):
-        """设置主界面内容（只调用一次）"""
-        # 主界面内容区
-        content_frame = ttk.Frame(self.main_view)
-        content_frame.pack(fill=tk.BOTH, expand=True)
-
-        # 左侧：数据显示面板
-        left_frame = ttk.Frame(content_frame, width=380)
-        left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 8), pady=5)
-        left_frame.pack_propagate(False)
-
-        # 姿态角数值显示
-        attitude_frame = ttk.LabelFrame(left_frame, text="实时姿态角 (°)")
-        attitude_frame.pack(fill=tk.X, pady=(0, 10), ipady=5)
-
-        self.attitude_labels = {}
-        angle_config = [
-            ('roll', '横滚', '#FF6B6B'),
-            ('pitch', '俯仰', '#4ECDC4'),
-            ('yaw', '偏航', '#45B7D1')
-        ]
-        for i, (angle, name, color) in enumerate(angle_config):
-            ttk.Label(attitude_frame, text=f"{name}({angle.upper()}):").grid(row=i, column=0, padx=8, pady=6, sticky='e')
-            self.attitude_labels[angle] = ttk.Label(attitude_frame, text="0.00", font=('Courier New', 13, 'bold'), foreground=color)
-            self.attitude_labels[angle].grid(row=i, column=1, padx=8, pady=6, sticky='w')
-
-        # 遥控通道显示
-        rc_frame = ttk.LabelFrame(left_frame, text="遥控通道值 (CH1-CH14)")
-        rc_frame.pack(fill=tk.X, pady=(0, 10), ipady=5)
-
-        self.rc_labels = []
-        for i in range(14):
-            row = i // 4
-            col = (i % 4) * 2
-            ttk.Label(rc_frame, text=f"CH{i+1}:").grid(row=row, column=col, padx=5, pady=4, sticky='e')
-            label = ttk.Label(rc_frame, text="1500", font=('Courier New', 10))
-            label.grid(row=row, column=col + 1, padx=5, pady=4, sticky='w')
-            self.rc_labels.append(label)
-
-        # 传感器数据
-        sensor_frame = ttk.LabelFrame(left_frame, text="IMU传感器原始数据")
-        sensor_frame.pack(fill=tk.X, pady=(0, 10), ipady=5)
-
-        # 加速度计
-        ttk.Label(sensor_frame, text="加速度计 (g):").grid(row=0, column=0, columnspan=6, sticky='w', padx=5, pady=3)
-        self.acc_labels = []
-        for i, axis in enumerate(['X', 'Y', 'Z']):
-            ttk.Label(sensor_frame, text=f"A{axis}:").grid(row=1, column=i * 2, padx=4, sticky='e')
-            label = ttk.Label(sensor_frame, text="0.000", font=('Courier New', 9))
-            label.grid(row=1, column=i * 2 + 1, padx=4, sticky='w')
-            self.acc_labels.append(label)
-
-        # 陀螺仪
-        ttk.Label(sensor_frame, text="陀螺仪 (°/s):").grid(row=2, column=0, columnspan=6, sticky='w', padx=5, pady=(6, 3))
-        self.gyro_labels = []
-        for i, axis in enumerate(['X', 'Y', 'Z']):
-            ttk.Label(sensor_frame, text=f"G{axis}:").grid(row=3, column=i * 2, padx=4, sticky='e')
-            label = ttk.Label(sensor_frame, text="0.000", font=('Courier New', 9))
-            label.grid(row=3, column=i * 2 + 1, padx=4, sticky='w')
-            self.gyro_labels.append(label)
-
-        # 气压计和温度
-        baro_frame = ttk.LabelFrame(left_frame, text="气压计 & 温度")
-        baro_frame.pack(fill=tk.X, pady=(0, 10), ipady=5)
-
-        ttk.Label(baro_frame, text="气压高度:").grid(row=0, column=0, padx=5, pady=4, sticky='e')
-        self.alt_label = ttk.Label(baro_frame, text="0 cm", font=('Courier New', 11, 'bold'))
-        self.alt_label.grid(row=0, column=1, padx=5, pady=4, sticky='w')
-
-        ttk.Label(baro_frame, text="温度:").grid(row=1, column=0, padx=5, pady=4, sticky='e')
-        self.temp_label = ttk.Label(baro_frame, text="0.0 °C", font=('Courier New', 11, 'bold'))
-        self.temp_label.grid(row=1, column=1, padx=5, pady=4, sticky='w')
-
-        # GPS数据
-        gps_frame = ttk.LabelFrame(left_frame, text="GPS定位")
-        gps_frame.pack(fill=tk.X, pady=(0, 10), ipady=5)
-
-        ttk.Label(gps_frame, text="状态:").grid(row=0, column=0, padx=5, pady=4, sticky='e')
-        self.gps_fix_label = ttk.Label(gps_frame, text="无定位", font=('Courier New', 11, 'bold'))
-        self.gps_fix_label.grid(row=0, column=1, padx=5, pady=4, sticky='w')
-
-        ttk.Label(gps_frame, text="卫星:").grid(row=1, column=0, padx=5, pady=4, sticky='e')
-        self.gps_snum_label = ttk.Label(gps_frame, text="0", font=('Courier New', 11))
-        self.gps_snum_label.grid(row=1, column=1, padx=5, pady=4, sticky='w')
-
-        ttk.Label(gps_frame, text="纬度:").grid(row=2, column=0, padx=5, pady=4, sticky='e')
-        self.gps_lat_label = ttk.Label(gps_frame, text="0.000000 °", font=('Courier New', 10))
-        self.gps_lat_label.grid(row=2, column=1, padx=5, pady=4, sticky='w')
-
-        ttk.Label(gps_frame, text="经度:").grid(row=3, column=0, padx=5, pady=4, sticky='e')
-        self.gps_lng_label = ttk.Label(gps_frame, text="0.000000 °", font=('Courier New', 10))
-        self.gps_lng_label.grid(row=3, column=1, padx=5, pady=4, sticky='w')
-
-        ttk.Label(gps_frame, text="高度:").grid(row=4, column=0, padx=5, pady=4, sticky='e')
-        self.gps_alt_label = ttk.Label(gps_frame, text="0.0 m", font=('Courier New', 11))
-        self.gps_alt_label.grid(row=4, column=1, padx=5, pady=4, sticky='w')
-
-        ttk.Label(gps_frame, text="速度:").grid(row=5, column=0, padx=5, pady=4, sticky='e')
-        self.gps_spd_label = ttk.Label(gps_frame, text="N:0 E:0 D:0 cm/s", font=('Courier New', 10))
-        self.gps_spd_label.grid(row=5, column=1, padx=5, pady=4, sticky='w')
-
-        # 遥杆位置可视化（两个摇杆平行放置）
-        stick_frame = ttk.LabelFrame(left_frame, text="遥杆位置")
-        stick_frame.pack(fill=tk.X, pady=(0, 10), ipady=5)
-
-        # 创建画布用于绘制两个摇杆位置
-        self.stick_canvas = tk.Canvas(stick_frame, width=260, height=130, bg="#FFFFFF", highlightthickness=1, highlightbackground="#CCCCCC")
-        self.stick_canvas.pack(pady=5)
-
-        # 两个摇杆的左上角位置和尺寸
-        left_x, left_y = 20, 10   # 左手摇杆方框左上角
-        right_x, right_y = 130, 10  # 右手摇杆方框左上角
-        box_size = 110  # 方框大小
-
-        # 绘制两个方框
-        self.stick_canvas.create_rectangle(left_x, left_y, left_x + box_size, left_y + box_size, outline="#333333", width=2)
-        self.stick_canvas.create_rectangle(right_x, right_y, right_x + box_size, right_y + box_size, outline="#333333", width=2)
-
-        # 摇杆中心位置
-        left_center_x = left_x + box_size // 2
-        left_center_y = left_y + box_size // 2
-        right_center_x = right_x + box_size // 2
-        right_center_y = right_y + box_size // 2
-
-        # 绘制准星（十字线代表中点）
-        self.stick_canvas.create_line(left_center_x - 15, left_center_y, left_center_x + 15, left_center_y, fill="#666666", width=1)
-        self.stick_canvas.create_line(left_center_x, left_center_y - 15, left_center_x, left_center_y + 15, fill="#666666", width=1)
-        self.stick_canvas.create_line(right_center_x - 15, right_center_y, right_center_x + 15, right_center_y, fill="#666666", width=1)
-        self.stick_canvas.create_line(right_center_x, right_center_y - 15, right_center_x, right_center_y + 15, fill="#666666", width=1)
-
-        # 摇杆位置点 - 中空小圆圈 (初始化在中心)
-        self.left_stick_dot = self.stick_canvas.create_oval(left_center_x-8, left_center_y-8, left_center_x+8, left_center_y+8, outline="#3498DB", width=3)
-        self.right_stick_dot = self.stick_canvas.create_oval(right_center_x-8, right_center_y-8, right_center_x+8, right_center_y+8, outline="#E74C3C", width=3)
-
-        # 右侧：图形显示区域
-        right_frame = ttk.Frame(content_frame)
-        right_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, pady=5)
-
-        # 3D姿态显示
-        fig_3d = plt.figure(figsize=(7, 4.5))
-        self.ax_3d = fig_3d.add_subplot(111, projection='3d')
-        self.init_3d_plot()
-        self.canvas_3d = FigureCanvasTkAgg(fig_3d, right_frame)
-        self.canvas_3d.get_tk_widget().pack(fill=tk.BOTH, expand=True, pady=(0, 6))
-
-        # 姿态角实时曲线
-        fig_2d = plt.figure(figsize=(7, 2.8))
-        self.ax_2d = fig_2d.add_subplot(111)
-        self.init_2d_plot()
-        self.canvas_2d = FigureCanvasTkAgg(fig_2d, right_frame)
-        self.canvas_2d.get_tk_widget().pack(fill=tk.BOTH, expand=True, pady=(0, 6))
-
-        # IMU原始数据波形曲线（加速度计+陀螺仪）放大显示
-        fig_imu = plt.figure(figsize=(9, 4.5))  # 增大图形尺寸
-        self.ax_imu = fig_imu.add_subplot(111)
-        self.init_imu_plot()
-        self.canvas_imu = FigureCanvasTkAgg(fig_imu, right_frame)
-        self.canvas_imu.get_tk_widget().pack(fill=tk.BOTH, expand=True)
-
-        # 底部日志区域
-        log_frame = ttk.LabelFrame(self.main_view, text="系统日志")
-        log_frame.pack(fill=tk.BOTH, pady=(10, 0), padx=5)
-
-        self.log_text = scrolledtext.ScrolledText(log_frame, height=7, wrap=tk.WORD, bg="#F8F9FA")
-        self.log_text.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
-        self.log_text.config(state=tk.DISABLED)
-
-    def init_3d_plot(self):
-        """初始化3D姿态可视化画布，优化画布参数适配精致无人机模型"""
-        self.ax_3d.clear()
-        self.ax_3d.set_xlabel('X轴（横滚）', labelpad=8, fontsize=9)
-        self.ax_3d.set_ylabel('Y轴（偏航）', labelpad=8, fontsize=9)
-        self.ax_3d.set_zlabel('Z轴（俯仰/高度）', labelpad=8, fontsize=9)
-        self.ax_3d.set_title('穿越机3D姿态实时显示（优化模型+直觉姿态方向）', fontsize=11, pad=12, weight='bold')
-        # 调整坐标轴范围，适配优化后模型尺寸
-        self.ax_3d.set_xlim(-2.5, 2.5)
-        self.ax_3d.set_ylim(-2.5, 2.5)
-        self.ax_3d.set_zlim(0, 3.5)
-        # 优化视角，更直观查看无人机姿态，关闭自动旋转
-        self.ax_3d.view_init(elev=30, azim=50)
-        # 关闭坐标轴网格，提升视觉整洁度
-        self.ax_3d.grid(False)
-
-    def init_2d_plot(self):
-        """初始化陀螺仪原始数据曲线（替代四元数曲线）"""
-        self.ax_2d.clear()
-        self.ax_2d.set_title('陀螺仪原始数据 (°/s) *100', fontsize=11, pad=10)
-        self.ax_2d.set_xlabel('时间 (s)')
-        self.ax_2d.set_ylabel('°/s')
-        self.ax_2d.grid(True, alpha=0.3)
-        self.ax_2d.set_ylim(-500, 500)  # 放大显示
-        # 初始化三条陀螺仪曲线
-        self.line_q0, = self.ax_2d.plot([], [], '#E74C3C', label='GyroX', linewidth=1.5)
-        self.line_q1, = self.ax_2d.plot([], [], '#27AE60', label='GyroY', linewidth=1.5)
-        self.line_q2, = self.ax_2d.plot([], [], '#3498DB', label='GyroZ', linewidth=1.5)
-        self.ax_2d.legend(loc='upper right', fontsize=9)
-
-    def init_imu_plot(self):
-        """初始化IMU原始数据波形曲线（放大显示）"""
-        self.ax_imu.clear()
-        self.ax_imu.set_title('IMU原始数据波形（加速度计 g | 陀螺仪 °/s）', fontsize=11, pad=10)
-        self.ax_imu.set_xlabel('时间 (s)')
-        self.ax_imu.set_ylabel('原始值')
-        self.ax_imu.grid(True, alpha=0.3)
-        self.ax_imu.set_ylim(-10, 10)  # 放大显示范围
-        # 加速度计曲线（g）
-        self.line_acc_x, = self.ax_imu.plot([], [], '#E74C3C', label='AccX(g)', linewidth=1.2)
-        self.line_acc_y, = self.ax_imu.plot([], [], '#27AE60', label='AccY(g)', linewidth=1.2)
-        self.line_acc_z, = self.ax_imu.plot([], [], '#3498DB', label='AccZ(g)', linewidth=1.2)
-        # 陀螺仪曲线（°/s）
-        self.line_gyro_x, = self.ax_imu.plot([], [], '#9B59B6', label='GyroX(°/s)', linewidth=1.2, linestyle='--')
-        self.line_gyro_y, = self.ax_imu.plot([], [], '#F39C12', label='GyroY(°/s)', linewidth=1.2, linestyle='--')
-        self.line_gyro_z, = self.ax_imu.plot([], [], '#1ABC9C', label='GyroZ(°/s)', linewidth=1.2, linestyle='--')
-        self.ax_imu.legend(loc='upper right', fontsize=8, ncol=2)
-
-    def log_message(self, msg):
-        """日志输出函数，带时间戳"""
-        current_time = datetime.now().strftime("%H:%M:%S")
-        log_str = f"[{current_time}] {msg}\n"
-        self.log_text.config(state=tk.NORMAL)
-        self.log_text.insert(tk.END, log_str)
-        # 自动滚动到最新日志
-        self.log_text.see(tk.END)
-        self.log_text.config(state=tk.DISABLED)
-
-    def clear_log(self):
-        """清空日志区域"""
-        self.log_text.config(state=tk.NORMAL)
-        self.log_text.delete(1.0, tk.END)
-        self.log_text.config(state=tk.DISABLED)
-        self.log_message("日志已清空")
-
-    def _update_pid_display(self, *params):
-        """收到的参数先缓存。调参页可能尚未创建，也可能正在编辑。"""
-        changed = params != self._last_pid
-        self._last_pid = params
-        if not hasattr(self, 'current_params_label'):
-            return
-        values = [f"{v:.4f}" for v in params[:9]] + [f"{params[9]:.0f}"]
-        if changed:
-            for name, value in zip(PID_FIELDS, values):
-                entry = getattr(self, name)
-                entry.delete(0, 'end')
-                entry.insert(0, value)
-        rows = [f"{k}: {', '.join(values[i:i+3])}" for k, i in zip(('Kp', 'Ki', 'Kd'), (0, 3, 6))]
-        self.current_params_label.config(text='\n'.join(["当前参数", *rows, f"上限 {values[9]} deg/s"]))
-
-    def update_status(self, text, color="red"):
-        """更新连接状态标签"""
-        self.status_label.config(text=f"状态：{text}", foreground=color)
-
-    def toggle_simulate(self):
-        """切换模拟数据模式，无硬件时测试界面"""
-        if self.is_connected:
-            messagebox.showwarning("提示", "请先断开串口连接，再切换模拟模式")
-            return
-        self.simulate_mode = not self.simulate_mode
-        if self.simulate_mode:
-            self.sim_btn.config(text="关闭模拟")
-            self.is_connected = True
-            self.is_thread_running = True
-            self.update_status("模拟数据模式", "green")
-            self.log_message("已开启模拟数据模式，自动生成ANO协议格式数据，姿态方向已优化贴合直觉")
-            # 启动模拟数据线程
-            self.receive_thread = threading.Thread(target=self.simulate_data_thread, daemon=True)
-            self.receive_thread.start()
-        else:
-            self.sim_btn.config(text="开启模拟")
-            self.is_connected = False
-            self.is_thread_running = False
-            self.update_status("未连接", "red")
-            self.log_message("已关闭模拟数据模式")
-
-    def toggle_view(self):
-        """切换主界面/调参窗口"""
-        if self.current_view == "main":
-            self.show_tune_view()
-        else:
-            self.show_main_view()
+        self.switch("main")
 
     def show_tune_view(self):
-        """显示调参窗口"""
-        self.main_view.pack_forget()
-        self.tune_view.pack(fill=tk.BOTH, expand=True)
-        self.current_view = "tune"
-        self.view_btn.config(text="主界面")
+        self.switch("tune")
 
-        # 重置时间基准，以便从0开始显示波形
-        self.start_plot_time = time.time()
-        # 重置手动拖动标志
-        self.tune_pan_manual = False
+    def select_trace(self, mode):
+        self.mode = mode
+        layout.highlight(self.modes, mode)
+        layout.highlight(self.tune_modes, mode)
+        self.set_range(True)
+        self._values.deadline = None
 
-        # 初始化调参窗口内容（如果尚未初始化）
-        if not hasattr(self, 'tune_initialized'):
-            self.setup_tune_view()
-            self.tune_initialized = True
-
-    def setup_tune_view(self):
-        """设置调参窗口布局"""
-        # 左侧参数区 - 加宽到400
-        left_frame = ttk.Frame(self.tune_view, width=400)
-        left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=(10, 20), pady=10)
-        left_frame.pack_propagate(False)
-
-        # 角速度环参数输入
-        param_frame = ttk.LabelFrame(left_frame, text="角速度环PID参数")
-        param_frame.pack(fill=tk.X, pady=(0, 10))
-
-        # Kp
-        ttk.Label(param_frame, text="Kp (比例):").grid(row=0, column=0, columnspan=6, sticky='w', padx=5, pady=3)
-        ttk.Label(param_frame, text="Roll:").grid(row=1, column=0, padx=5, pady=2, sticky='e')
-        self.kp_roll = ttk.Entry(param_frame, width=10)
-        self.kp_roll.grid(row=1, column=1, padx=5, pady=2)
-        ttk.Label(param_frame, text="Pitch:").grid(row=1, column=2, padx=5, pady=2, sticky='e')
-        self.kp_pitch = ttk.Entry(param_frame, width=10)
-        self.kp_pitch.grid(row=1, column=3, padx=5, pady=2)
-        ttk.Label(param_frame, text="Yaw:").grid(row=1, column=4, padx=5, pady=2, sticky='e')
-        self.kp_yaw = ttk.Entry(param_frame, width=10)
-        self.kp_yaw.grid(row=1, column=5, padx=5, pady=2)
-
-        # Ki
-        ttk.Label(param_frame, text="Ki (积分):").grid(row=2, column=0, columnspan=6, sticky='w', padx=5, pady=(8, 2))
-        ttk.Label(param_frame, text="Roll:").grid(row=3, column=0, padx=5, pady=2, sticky='e')
-        self.ki_roll = ttk.Entry(param_frame, width=10)
-        self.ki_roll.grid(row=3, column=1, padx=5, pady=2)
-        ttk.Label(param_frame, text="Pitch:").grid(row=3, column=2, padx=5, pady=2, sticky='e')
-        self.ki_pitch = ttk.Entry(param_frame, width=10)
-        self.ki_pitch.grid(row=3, column=3, padx=5, pady=2)
-        ttk.Label(param_frame, text="Yaw:").grid(row=3, column=4, padx=5, pady=2, sticky='e')
-        self.ki_yaw = ttk.Entry(param_frame, width=10)
-        self.ki_yaw.grid(row=3, column=5, padx=5, pady=2)
-
-        # Kd
-        ttk.Label(param_frame, text="Kd (微分):").grid(row=4, column=0, columnspan=6, sticky='w', padx=5, pady=(8, 2))
-        ttk.Label(param_frame, text="Roll:").grid(row=5, column=0, padx=5, pady=2, sticky='e')
-        self.kd_roll = ttk.Entry(param_frame, width=10)
-        self.kd_roll.grid(row=5, column=1, padx=5, pady=2)
-        ttk.Label(param_frame, text="Pitch:").grid(row=5, column=2, padx=5, pady=2, sticky='e')
-        self.kd_pitch = ttk.Entry(param_frame, width=10)
-        self.kd_pitch.grid(row=5, column=3, padx=5, pady=2)
-        ttk.Label(param_frame, text="Yaw:").grid(row=5, column=4, padx=5, pady=2, sticky='e')
-        self.kd_yaw = ttk.Entry(param_frame, width=10)
-        self.kd_yaw.grid(row=5, column=5, padx=5, pady=2)
-
-        # 角速度上限
-        rate_frame = ttk.LabelFrame(left_frame, text="角速度上限")
-        rate_frame.pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(rate_frame, text="deg/s:").grid(row=0, column=0, padx=5, pady=5, sticky='e')
-        self.rate_limit = ttk.Entry(rate_frame, width=10)
-        self.rate_limit.grid(row=0, column=1, padx=5, pady=5)
-
-        # 发送按钮
-        send_frame = ttk.Frame(left_frame)
-        send_frame.pack(fill=tk.X, pady=10)
-        self.send_btn = ttk.Button(send_frame, text="发送参数", command=self.send_tune_params)
-        self.send_btn.pack(side=tk.LEFT, padx=5)
-        ttk.Button(send_frame, text="读取参数", command=self.query_pid_params).pack(side=tk.LEFT, padx=5)
-        ttk.Label(send_frame, text="锁定电机后才能修改").pack(side=tk.LEFT, padx=5)
-
-        # 当前参数显示
-        self.current_params_label = ttk.Label(left_frame, text="当前参数:\n等待读取...",
-                                              font=('Courier New', 9), foreground="#333333", justify='left')
-        self.current_params_label.pack(fill=tk.X, pady=10)
-        params, self._last_pid = self._last_pid, None
-        self._update_pid_display(*(params or RATE_DEFAULTS))
-        if params is None:
-            self._last_pid = None
-            self.current_params_label.config(text="输入框为固件默认值，等待读取当前参数")
-
-        # 右侧波形区
-        right_frame = ttk.Frame(self.tune_view)
-        right_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(0, 10), pady=10)
-
-        # 波形切换按钮
-        self.wave_type = tk.StringVar(value="gyro")  # gyro/angle/alt
-        wave_btn_frame = ttk.Frame(right_frame)
-        wave_btn_frame.pack(fill=tk.X, pady=(0, 5))
-        ttk.Radiobutton(wave_btn_frame, text="角速度", variable=self.wave_type,
-                        value="gyro", command=self.update_tune_wave_view).pack(side=tk.LEFT, padx=10)
-        ttk.Radiobutton(wave_btn_frame, text="角度", variable=self.wave_type,
-                        value="angle", command=self.update_tune_wave_view).pack(side=tk.LEFT, padx=10)
-        ttk.Radiobutton(wave_btn_frame, text="高度", variable=self.wave_type,
-                        value="alt", command=self.update_tune_wave_view).pack(side=tk.LEFT, padx=10)
-
-        # Y轴范围设置（滑条）
-        ylim_frame = ttk.Frame(right_frame)
-        ylim_frame.pack(fill=tk.X, pady=(0, 5))
-        ttk.Label(ylim_frame, text="Y轴:").pack(side=tk.LEFT, padx=5)
-
-        # 下限滑条
-        self.ymin_scale = tk.Scale(ylim_frame, from_=-900, to=900, orient=tk.HORIZONTAL,
-                                   length=150, resolution=10, showvalue=True)
-        self.ymin_scale.set(-900)
-        self.ymin_scale.pack(side=tk.LEFT, padx=5)
-
-        # 上限滑条
-        self.ymax_scale = tk.Scale(ylim_frame, from_=-900, to=900, orient=tk.HORIZONTAL,
-                                   length=150, resolution=10, showvalue=True)
-        self.ymax_scale.set(900)
-        self.ymax_scale.pack(side=tk.LEFT, padx=5)
-
-        ttk.Button(ylim_frame, text="应用", command=self.apply_tune_ylim).pack(side=tk.LEFT, padx=10)
-
-        # 波形画布容器
-        self.wave_container = ttk.Frame(right_frame)
-        self.wave_container.pack(fill=tk.BOTH, expand=True)
-
-        # 三个波形图（初始隐藏）
-        fig_gyro = plt.figure(figsize=(10, 6))
-        self.ax_gyro_tune = fig_gyro.add_subplot(111)
-        self.init_gyro_tune_plot()
-        self.canvas_gyro_tune = FigureCanvasTkAgg(fig_gyro, self.wave_container)
-
-        fig_angle = plt.figure(figsize=(10, 6))
-        self.ax_angle_tune = fig_angle.add_subplot(111)
-        self.init_angle_tune_plot()
-        self.canvas_angle_tune = FigureCanvasTkAgg(fig_angle, self.wave_container)
-
-        fig_alt = plt.figure(figsize=(10, 6))
-        self.ax_alt_tune = fig_alt.add_subplot(111)
-        self.init_alt_tune_plot()
-        self.canvas_alt_tune = FigureCanvasTkAgg(fig_alt, self.wave_container)
-
-        # 默认显示角速度
-        self.update_tune_wave_view()
-
-    def init_gyro_tune_plot(self):
-        """初始化调参窗口角速度波形"""
-        self.ax_gyro_tune.clear()
-        self.ax_gyro_tune.set_title('角速度 (°/s) - 放大显示', fontsize=11, pad=8)
-        self.ax_gyro_tune.set_xlabel('时间 (s)')
-        self.ax_gyro_tune.set_ylabel('°/s')
-        self.ax_gyro_tune.grid(True, alpha=0.3)
-        self.ax_gyro_tune.set_ylim(-800, 800)
-        # 增加历史数据长度
-        self.max_history = 100
-        self.gyro_t_x, = self.ax_gyro_tune.plot([], [], '#E74C3C', label='Roll', linewidth=1.5)
-        self.gyro_t_y, = self.ax_gyro_tune.plot([], [], '#27AE60', label='Pitch', linewidth=1.5)
-        self.gyro_t_z, = self.ax_gyro_tune.plot([], [], '#3498DB', label='Yaw', linewidth=1.5)
-        self.ax_gyro_tune.legend(loc='upper right', fontsize=9)
-
-    def init_angle_tune_plot(self):
-        """初始化调参窗口角度波形"""
-        self.ax_angle_tune.clear()
-        self.ax_angle_tune.set_title('角度 (°)', fontsize=11, pad=8)
-        self.ax_angle_tune.set_xlabel('时间 (s)')
-        self.ax_angle_tune.set_ylabel('°')
-        self.ax_angle_tune.grid(True, alpha=0.3)
-        self.ax_angle_tune.set_ylim(-90, 90)
-        self.angle_t_roll, = self.ax_angle_tune.plot([], [], '#E74C3C', label='Roll', linewidth=1.5)
-        self.angle_t_pitch, = self.ax_angle_tune.plot([], [], '#27AE60', label='Pitch', linewidth=1.5)
-        self.angle_t_yaw, = self.ax_angle_tune.plot([], [], '#3498DB', label='Yaw', linewidth=1.5)
-        self.ax_angle_tune.legend(loc='upper right', fontsize=9)
-
-    def init_alt_tune_plot(self):
-        """初始化调参窗口高度波形"""
-        self.ax_alt_tune.clear()
-        self.ax_alt_tune.set_title('高度 (cm) - 气压计', fontsize=11, pad=8)
-        self.ax_alt_tune.set_xlabel('时间 (s)')
-        self.ax_alt_tune.set_ylabel('cm')
-        self.ax_alt_tune.grid(True, alpha=0.3)
-        self.alt_t_data, = self.ax_alt_tune.plot([], [], '#9B59B6', label='高度', linewidth=1.5)
-        self.ax_alt_tune.legend(loc='upper right', fontsize=9)
-
-        # 高度历史数据
-        self.alt_history = deque(maxlen=self.max_history)
-
-    def send_tune_params(self):
-        """发送调参参数到飞控"""
-        self.log_message(f"发送参数按钮被点击, is_connected={self.is_connected}")
-        if not self.is_connected:
-            messagebox.showwarning("提示", "请先连接串口")
+    def set_range(self, auto=False):
+        if auto:
+            self.limit = None
+            for field in self.bounds:
+                field.delete(0, "end")
             return
-
-        if not self.serial_port or not self.serial_port.is_open:
-            messagebox.showwarning("提示", "串口未打开")
-            return
-
         try:
-            fields = [getattr(self, name).get() for name in PID_FIELDS]
-            for command in rate_commands(fields):
-                self.serial_port.write(command.encode('ascii'))
-                self.log_message(f"已发送 {command.strip()}")
-                time.sleep(0.05)
-            self.current_params_label.config(text="命令已发送，等待飞控回读确认")
-            self.query_pid_params()
-        except Exception as e:
-            messagebox.showerror("错误", f"发送失败: {str(e)}")
-
-    def query_pid_params(self):
-        """查询飞控当前PID参数"""
-        if not self.is_connected:
-            messagebox.showwarning("提示", "请先连接串口")
-            return
-
-        try:
-            self._last_pid = None
-            cmd = "fc_show_rate_params\r\n"
-            self.serial_port.write(cmd.encode('utf-8'))
-            self.log_message("已发送参数查询命令")
-        except Exception as e:
-            messagebox.showerror("错误", f"发送失败: {str(e)}")
-
-    def update_tune_wave_view(self):
-        """切换波形显示"""
-        # 隐藏所有画布
-        self.canvas_gyro_tune.get_tk_widget().pack_forget()
-        self.canvas_angle_tune.get_tk_widget().pack_forget()
-        self.canvas_alt_tune.get_tk_widget().pack_forget()
-
-        # 显示选中的画布
-        wave_type = self.wave_type.get()
-        if wave_type == "gyro":
-            self.canvas_gyro_tune.get_tk_widget().pack(fill=tk.BOTH, expand=True)
-        elif wave_type == "angle":
-            self.canvas_angle_tune.get_tk_widget().pack(fill=tk.BOTH, expand=True)
-        elif wave_type == "alt":
-            self.canvas_alt_tune.get_tk_widget().pack(fill=tk.BOTH, expand=True)
-
-    def apply_tune_ylim(self):
-        """应用Y轴范围设置"""
-        try:
-            y_min = self.ymin_scale.get()
-            y_max = self.ymax_scale.get()
-            wave_type = self.wave_type.get()
-
-            if wave_type == "gyro":
-                self.ax_gyro_tune.set_ylim(y_min, y_max)
-                self.canvas_gyro_tune.draw()
-            elif wave_type == "angle":
-                self.ax_angle_tune.set_ylim(y_min, y_max)
-                self.canvas_angle_tune.draw()
-            elif wave_type == "alt":
-                self.ax_alt_tune.set_ylim(y_min, y_max)
-                self.canvas_alt_tune.draw()
-
-            self.log_message(f"Y轴范围已设置: {y_min} ~ {y_max}")
+            low, high = (float(e.get()) for e in self.bounds)
+            if not -1e7 <= low < high <= 1e7 or high - low < 1e-6:
+                raise ValueError()
+            self.limit = low, high
         except ValueError:
-            messagebox.showerror("错误", "请输入有效的数字")
+            self.log_message("纵轴需要两个有效数字，下限须小于上限。", True)
 
-    def pan_left(self):
-        """波形左移（查看历史数据）"""
+    def pan(self, direction):
+        if not direction or not self.history:
+            self.manual = None
+        else:
+            span = float(self.span.get())
+            end = self.history[-1][0]
+            target = (self.manual if self.manual is not None else end) + direction * span * 0.5
+            self.manual = max(self.history[0][0] + span, target)
+            if self.manual >= end:
+                self.manual = None
+        self.pan_state.config(text="历史" if self.manual else "实时")
+
+    def log_message(self, message, warn=False, *, notice=True):
+        message = str(message).replace("\x00", "").strip()[:400]
+        when = datetime.now().strftime("%H:%M:%S")
+        log = self.log_text
+        log.config(state="normal")
+        log.insert("end", when + "   ", "when")
+        log.insert("end", message + "\n", "problem" if warn else "normal")
+        count = int(log.index("end-1c").split(".")[0])
+        if count > 401:
+            log.delete("1.0", f"{count - 400}.0")
+        log.see("end")
+        log.config(state="disabled")
+        if notice:
+            self.notice.config(text=message[:63], fg=layout.AMBER if warn else layout.MUTED)
+
+    def clear_log(self):
+        self.log_text.config(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.config(state="disabled")
+
+    def refresh_ports(self):
         try:
-            self.tune_pan_manual = True  # 标记手动拖动
-            window = float(self.pan_window.get())
-            wave_type = self.wave_type.get()
-            current_time = time.time() - self.start_plot_time
+            from serial.tools.list_ports import comports
 
-            # 获取当前X轴范围
-            xlim = self._get_ax(wave_type).get_xlim()
-            left = max(0, xlim[0] - window)
-            right = max(window, xlim[1] - window)
+            self.port_entry.config(values=sorted(port.device for port in comports()))
+        except (ImportError, OSError) as exc:
+            self.log_message(f"串口枚举失败，请检查 pyserial 或手动输入端口。{exc}", True)
 
-            self._get_ax(wave_type).set_xlim(left, right)
-            self._get_canvas(wave_type).draw()
-            self.log_message(f"已左移查看历史，当前显示: {left:.1f}s ~ {right:.1f}s")
-        except Exception as e:
-            messagebox.showerror("错误", str(e))
+    def _buttons(self):
+        online = self.session is not None and self.is_connected and not self.session.stop.is_set()
+        busy = self.session is not None
+        state = "normal" if online else "disabled"
+        self.read_btn.config(state=state)
+        self.probe.config(state=state)
+        can_write = (
+            online and self._last_pid and time.monotonic() - self.pid_time < 3 and not self.pending
+        )
+        self.write_btn.config(
+            state="normal" if can_write else "disabled", bg=layout.CYAN if can_write else layout.TINT
+        )
+        for key in PID_FIELDS:
+            getattr(self, key).config(
+                state="disabled" if self.pending else "normal",
+                disabledbackground=layout.BG,
+                disabledforeground=layout.MUTED,
+            )
+        self.sim_btn.config(
+            text="停止模拟" if self.simulate_mode else "启动模拟", state="disabled" if busy else "normal"
+        )
+        self.port_entry.config(state="disabled" if busy or self.simulate_mode else "normal")
+        self.baud_box.config(state=self.port_entry.cget("state"))
+        self.connect_btn.config(
+            text="断开串口" if online else "取消连接" if busy else "连接串口",
+            state="disabled" if self.simulate_mode else "normal",
+            bg=layout.TINT if self.simulate_mode else layout.CYAN,
+        )
+        saving = self.recorder and self.recorder.stop.is_set()
+        self.record_btn.config(
+            state="normal" if self.is_connected and not saving else "disabled",
+            fg=layout.PINK if self.recorder else layout.INK,
+            text="正在保存" if saving else "●   停止记录" if self.recorder else "●   记录 CSV",
+        )
 
-    def pan_right(self):
-        """波形右移（查看最新数据）"""
-        try:
-            self.tune_pan_manual = True  # 标记手动拖动
-            window = float(self.pan_window.get())
-            wave_type = self.wave_type.get()
-            current_time = time.time() - self.start_plot_time
+    def _reset(self):
+        self.reset_data()
+        self.connected_at = self.rate_at = time.monotonic()
+        self.rate = self.total = self.frame_base = 0
+        self.pending = self.manual = None
+        self.editing = False
+        self.pid_time = self.probe_start = 0
+        self.pan_state.config(text="实时")
+        self.current_params_label.config(text="等待回读")
+        self.tune_state.config(text="连接后先读取飞控参数", fg=layout.AMBER)
+        self.probe_time.config(text="未读取")
+        for name, default in zip(PID_FIELDS, RATE_DEFAULTS):
+            field = getattr(self, name)
+            field.delete(0, "end")
+            field.insert(0, str(default))
+        for field in self.diag_fields.values():
+            field.config(text="—", fg=layout.INK)
+        self._metrics.deadline = self._values.deadline = self._samples.deadline = None
 
-            # 获取当前X轴范围
-            xlim = self._get_ax(wave_type).get_xlim()
-            left = xlim[0] + window
-            right = min(current_time, xlim[1] + window)
-
-            self._get_ax(wave_type).set_xlim(left, right)
-            self._get_canvas(wave_type).draw()
-            self.log_message(f"已右移，当前显示: {left:.1f}s ~ {right:.1f}s")
-        except Exception as e:
-            messagebox.showerror("错误", str(e))
-
-    def pan_latest(self):
-        """跳转到最新数据"""
-        try:
-            self.tune_pan_manual = False  # 恢复自动滚动
-            window = float(self.pan_window.get())
-            wave_type = self.wave_type.get()
-            current_time = time.time() - self.start_plot_time
-
-            self._get_ax(wave_type).set_xlim(current_time - window, current_time)
-            self._get_canvas(wave_type).draw()
-            self.log_message(f"已跳转到最新，当前显示: {current_time - window:.1f}s ~ {current_time:.1f}s")
-        except Exception as e:
-            messagebox.showerror("错误", str(e))
-
-    def _get_ax(self, wave_type):
-        """获取当前波形类型的axes"""
-        if wave_type == "gyro":
-            return self.ax_gyro_tune
-        elif wave_type == "angle":
-            return self.ax_angle_tune
-        elif wave_type == "alt":
-            return self.ax_alt_tune
-
-    def _get_canvas(self, wave_type):
-        """获取当前波形类型的canvas"""
-        if wave_type == "gyro":
-            return self.canvas_gyro_tune
-        elif wave_type == "angle":
-            return self.canvas_angle_tune
-        elif wave_type == "alt":
-            return self.canvas_alt_tune
+    def toggle_simulate(self):
+        if self.session:
+            return
+        if self.simulate_mode:
+            self.disconnect_serial()
+            return
+        self._reset()
+        self.is_connected = self.simulate_mode = True
+        self.status_label.config(text="●  模拟数据", fg=layout.AMBER)
+        self.log_message("模拟模式使用合成数据，串口和写入功能已关闭。")
+        self.simulate(time.monotonic())
+        self._buttons()
 
     def toggle_connection(self):
-        """切换串口连接/断开状态"""
-        if self.simulate_mode:
-            messagebox.showwarning("提示", "请先关闭模拟模式，再连接串口")
-            return
-        if self.is_connected:
+        if self.session:
             self.disconnect_serial()
-        else:
-            self.connect_serial()
+            return
+        self.connect_serial()
 
     def connect_serial(self):
-        """连接串口，初始化通信"""
+        if self.session or self.simulate_mode:
+            return
         try:
             port = self.port_entry.get().strip()
-            baud = int(self.baud_entry.get().strip())
-            if not port:
-                messagebox.showerror("错误", "请输入有效的串口号，如COM3、COM8")
-                return
-
-            self.serial_port = serial.Serial(port, baud, timeout=0.05)
-            self.is_connected = True
-            self.is_thread_running = True
-            self.connect_btn.config(text="断开串口")
-            self.update_status(f"已连接 {port}@{baud}", "green")
-            self.log_message(f"串口连接成功：{port}，波特率{baud}")
-            self.log_message("等待接收ANO协议飞控数据，姿态旋转方向已修正，贴合操控直觉")
-
-            # 启动串口数据接收线程
-            self.receive_thread = threading.Thread(target=self.receive_data_thread, daemon=True)
-            self.receive_thread.start()
-
-        except serial.SerialException as e:
-            self.log_message(f"串口连接失败：{str(e)}")
-            messagebox.showerror("串口错误", f"连接失败：{str(e)}\n请检查串口号、波特率，或是否被占用")
+            baud = int(self.baud_box.get())
+            if not port or not 1200 <= baud <= 3000000:
+                raise ValueError()
         except ValueError:
-            self.log_message("波特率输入错误，请输入纯数字")
-            messagebox.showerror("输入错误", "波特率必须为纯数字")
-        except Exception as e:
-            self.log_message(f"未知错误：{str(e)}")
+            self.log_message("请选择串口并填写有效波特率。", True)
+            return
+        self._reset()
+        self.session = SerialSession(port, baud)
+        self.session.start()
+        self.status_label.config(text="●  连接中", fg=layout.BLUE)
+        self._buttons()
 
     def disconnect_serial(self):
-        """断开串口连接，清理线程"""
+        if self.session:
+            self.session.close()
+        if self.recorder:
+            self.recorder.close()
+        self.is_connected = self.simulate_mode = False
+        self.status_label.config(text="●  未连接", fg=layout.MUTED)
+        self._reset()
+        self._buttons()
+        self.log_message("已停止接收。")
+
+    def _receive(self, now):
+        session = self.session
+        if not session:
+            return
+        if session.closed.is_set():
+            self.session = None
+            self.disconnect_serial()
+            self.log_message(
+                f"串口已断开，{session.error}" if session.error else "串口已关闭。", bool(session.error)
+            )
+            return
+        if session.stop.is_set() or not session.opened.is_set():
+            return
         if not self.is_connected:
-            return
-        try:
-            self.is_thread_running = False
-            self.is_connected = False
-            # 关闭串口
-            if self.serial_port and self.serial_port.is_open:
-                self.serial_port.close()
-            # 等待线程退出
-            time.sleep(0.1)
-            self.connect_btn.config(text="连接串口")
-            self.update_status("未连接", "red")
-            self.log_message("串口已断开")
-        except Exception as e:
-            self.log_message(f"断开串口出错：{str(e)}")
-
-    # ====================== 匿名科创ANO协议核心解析模块 ======================
-    ano_verify_checksum = staticmethod(ano_verify_checksum)
-
-    def euler_angles_from_quaternion(self):
-        """从四元数转换为欧拉角（避免万向节锁问题）"""
-        q0, q1, q2, q3 = self.quaternion
-
-        # 归一化四元数
-        norm = np.sqrt(q0*q0 + q1*q1 + q2*q2 + q3*q3)
-        if norm < 0.001:
-            return
-        q0, q1, q2, q3 = q0/norm, q1/norm, q2/norm, q3/norm
-
-        # 横滚角 (Roll) - 交换q1,q2
-        roll = np.arctan2(2.0*(q0*q2 + q1*q3), 1.0 - 2.0*(q2*q2 + q1*q1))
-        # 俯仰角 (Pitch) - 交换q1,q2
-        sinp = 2.0*(q0*q1 - q3*q2)
-        if np.abs(sinp) >= 1:
-            pitch = np.copysign(np.pi/2, sinp)
-        else:
-            pitch = np.arcsin(sinp)
-        # 偏航角 (Yaw)
-        yaw = np.arctan2(2.0*(q0*q3 + q1*q2), 1.0 - 2.0*(q2*q2 + q3*q3))
-
-        # 转换为角度
-        self.euler_angles['roll'] = np.degrees(roll)
-        self.euler_angles['pitch'] = -np.degrees(pitch)
-        self.euler_angles['yaw'] = np.degrees(yaw)
-
-    def parse_ano_frame(self, frame):
-        """
-        解析ANO协议完整数据帧，适配你提供的飞控发送函数
-        功能码对应：0x01-IMU原始数据  0x03-欧拉角  0x04-四元数
-        """
-        try:
-            func_code = frame[2]  # 功能码
-            data_len = frame[3]   # 数据长度
-
-            # 功能码0x03：欧拉角（俯仰、横滚、偏航）
-            # 根据您的代码: uint16_t A_int = (uint16_t)(A * 100);
-            # 数据顺序：A(俯仰pitch), B(横滚roll), C(偏航yaw)
-            if func_code == 0x03 and data_len == 0x07:
-                # 解析姿态角数据（3个int16，每个代表角度*100）
-                # 注意：您的代码中A是俯仰，B是横滚，C是偏航
-                pitch_raw = struct.unpack('<h', frame[4:6])[0]  # A - 俯仰角
-                roll_raw = struct.unpack('<h', frame[6:8])[0]   # B - 横滚角
-                yaw_raw = struct.unpack('<h', frame[8:10])[0]   # C - 偏航角
-
-                # 转换为浮点角度值（除以100）
-                self.euler_angles['pitch'] = pitch_raw / 100.0
-                self.euler_angles['roll'] = roll_raw / 100.0
-                self.euler_angles['yaw'] = yaw_raw / 100.0
-
-            # 功能码0x01：IMU原始数据（加速度、陀螺仪、震动状态）
-            elif func_code == 0x01 and data_len == 0x0D:
-                # 解析加速度计int16
-                ax = struct.unpack('<h', frame[4:6])[0]
-                ay = struct.unpack('<h', frame[6:8])[0]
-                az = struct.unpack('<h', frame[8:10])[0]
-                # 解析陀螺仪int16
-                gx = struct.unpack('<h', frame[10:12])[0]
-                gy = struct.unpack('<h', frame[12:14])[0]
-                gz = struct.unpack('<h', frame[14:16])[0]
-                # 震动状态
-                self.shock_status = frame[16]
-                # 单位转换（适配常规飞控量程）
-                self.imu_raw['acc'] = [ax / 1000.0, ay / 1000.0, az / 1000.0]
-                self.imu_raw['gyro'] = [gx / 10.0, gy / 10.0, gz / 10.0]
-
-            # 功能码0x04：四元数数据
-            elif func_code == 0x04 and data_len == 0x09:
-                # 四元数放大10000倍发送，需还原
-                v0 = struct.unpack('<h', frame[4:6])[0] / 10000.0
-                v1 = struct.unpack('<h', frame[6:8])[0] / 10000.0
-                v2 = struct.unpack('<h', frame[8:10])[0] / 10000.0
-                v3 = struct.unpack('<h', frame[10:12])[0] / 10000.0
-                # 归一化四元数
-                norm = np.sqrt(v0*v0 + v1*v1 + v2*v2 + v3*v3)
-                if norm > 0.001:
-                    v0, v1, v2, v3 = v0/norm, v1/norm, v2/norm, v3/norm
-                self.quaternion = [v0, v1, v2, v3]
-                # 从四元数转换为欧拉角（避免万向节锁）
-                self.euler_angles_from_quaternion()
-
-            # 功能码0x02：传感器数据（罗盘、气压、温度）
-            elif func_code == 0x02 and data_len == 0x0E:
-                # 解析磁罗盘 int16 * 3
-                mag_x = struct.unpack('<h', frame[4:6])[0]
-                mag_y = struct.unpack('<h', frame[6:8])[0]
-                mag_z = struct.unpack('<h', frame[8:10])[0]
-                self.sensor_data['mag'] = [mag_x, mag_y, mag_z]
-                # 解析气压高度 int32 (cm)
-                alt_bar = struct.unpack('<i', frame[10:14])[0]
-                self.sensor_data['alt_bar'] = alt_bar
-                # 解析温度 int16 (0.1°C)
-                temp_raw = struct.unpack('<h', frame[14:16])[0]
-                self.sensor_data['temp'] = temp_raw / 10.0  # 转换为°C
-                # 状态字节
-                self.sensor_data['bar_sta'] = frame[16]
-                self.sensor_data['mag_sta'] = frame[17]
-
-            # 功能码0x40：遥控器通道数据（通道1-10: ROL, PIT, THR, YAW, AUX1-6）
-            elif func_code == 0x40 and data_len == 0x14:
-                # 解析10个通道 (int16 × 10)
-                rol = struct.unpack('<h', frame[4:6])[0]
-                pit = struct.unpack('<h', frame[6:8])[0]
-                thr = struct.unpack('<h', frame[8:10])[0]
-                yaw = struct.unpack('<h', frame[10:12])[0]
-                aux1 = struct.unpack('<h', frame[12:14])[0]
-                aux2 = struct.unpack('<h', frame[14:16])[0]
-                aux3 = struct.unpack('<h', frame[16:18])[0]
-                aux4 = struct.unpack('<h', frame[18:20])[0]
-                aux5 = struct.unpack('<h', frame[20:22])[0]
-                aux6 = struct.unpack('<h', frame[22:24])[0]
-                # 更新通道数据 (0-9 对应 CH1-10)
-                self.rc_channels[0] = rol
-                self.rc_channels[1] = pit
-                self.rc_channels[2] = thr
-                self.rc_channels[3] = yaw
-                self.rc_channels[4] = aux1
-                self.rc_channels[5] = aux2
-                self.rc_channels[6] = aux3
-                self.rc_channels[7] = aux4
-                self.rc_channels[8] = aux5
-                self.rc_channels[9] = aux6
-
-            # 功能码0x41：遥控器额外通道数据（通道11-14: AUX7-10）
-            elif func_code == 0x41 and data_len == 0x08:
-                # 解析4个通道 (int16 × 4)
-                aux7 = struct.unpack('<h', frame[4:6])[0]
-                aux8 = struct.unpack('<h', frame[6:8])[0]
-                aux9 = struct.unpack('<h', frame[8:10])[0]
-                aux10 = struct.unpack('<h', frame[10:12])[0]
-                # 更新通道数据 (10-13 对应 CH11-14)
-                self.rc_channels[10] = aux7
-                self.rc_channels[11] = aux8
-                self.rc_channels[12] = aux9
-                self.rc_channels[13] = aux10
-
-            # 功能码0x30：GPS数据
-            elif func_code == 0x30 and data_len == 0x17:
-                # fix_sta(1) + s_num(1) + lng(4) + lat(4) + alt_gps(4) + n_spe(2) + e_spe(2) + d_spe(2) + pdop(1) + sacc(1) + vacc(1) = 23字节
-                fix_sta = frame[4]   # 定位状态
-                s_num = frame[5]    # 卫星数量
-                lng = struct.unpack('<i', frame[6:10])[0]   # 经度 (deg * 1e7)
-                lat = struct.unpack('<i', frame[10:14])[0]   # 纬度 (deg * 1e7)
-                alt_gps = struct.unpack('<i', frame[14:18])[0]  # GPS高度 (mm)
-                n_spe = struct.unpack('<h', frame[18:20])[0]  # 北向速度 (cm/s)
-                e_spe = struct.unpack('<h', frame[20:22])[0]  # 东向速度 (cm/s)
-                d_spe = struct.unpack('<h', frame[22:24])[0]  # 下向速度 (cm/s)
-                pdop = frame[24]    # 位置精度因子
-                sacc = frame[25] * 100    # 速度精度 (mm/s)
-                vacc = frame[26] * 100    # 高度精度 (mm)
-
-                # 更新GPS数据
-                self.gps_data['fix_sta'] = fix_sta
-                self.gps_data['s_num'] = s_num
-                self.gps_data['lng'] = lng
-                self.gps_data['lat'] = lat
-                self.gps_data['alt_gps'] = alt_gps
-                self.gps_data['n_spe'] = n_spe
-                self.gps_data['e_spe'] = e_spe
-                self.gps_data['d_spe'] = d_spe
-                self.gps_data['pdop'] = pdop
-                self.gps_data['sacc'] = sacc
-                self.gps_data['vacc'] = vacc
-
-            elif func_code in (0xF1, 0xF4) and data_len == 20:
-                self.root.after(0, self._update_pid_display, *decode_rate_pid(frame))
-
-            # 记录数据
-            self.append_data_log()
-
-        except Exception as e:
-            # 解析异常忽略，避免程序崩溃
-            pass
-
-    def receive_data_thread(self):
-        """按连接独立保存半帧，避免重连时拼入上个串口的数据。"""
-        port = self.serial_port
-        stream = AnoStream()
-        self._pid_lines = {}
-        while self.is_thread_running and self.serial_port is port:
-            try:
-                count = min(port.in_waiting, 4096) if port and port.is_open else 0
-                for item in stream.feed(port.read(count) if count else b''):
-                    if isinstance(item, bytes):
-                        self.parse_ano_frame(item)
-                    elif not self.parse_pid_response(item):
-                        self.root.after(0, self.log_message, f"飞控 {item}")
-                time.sleep(0.005)
-            except Exception as e:
-                if self.is_thread_running:
-                    self.root.after(0, self.log_message, f"数据接收异常 {e}")
-                    time.sleep(0.5)
-
-    def parse_pid_response(self, line):
-        """兼容 MSH 文本回读，一组完整数据只刷新一次界面。"""
-        try:
-            key, _, text = line.partition(':')
-            key = key.strip()
-            if key == 'Rate Limit':
-                values = float(text.split()[0])
-            elif key in ('Roll', 'Pitch', 'Yaw'):
-                fields = dict(pair.strip().split('=', 1) for pair in text.split(','))
-                values = tuple(float(fields[k]) for k in ('Kp', 'Ki', 'Kd'))
+            self.is_connected = True
+            self.status_label.config(text="●  已连接", fg=layout.CYAN)
+            self.log_message(f"{session.name} 已连接，等待有效数据。")
+            self._buttons()
+        self.total = session.frames
+        for stamp, item in session.take():
+            if now - stamp > 0.5:
+                with session.lock:
+                    session.dropped += 1
+                continue
+            if isinstance(item, bytes):
+                if self.parse_ano_frame(item):
+                    code = 3 if item[2] == 4 else item[2]
+                    self.stamps[code] = stamp
+                    if code == 3:
+                        self.sample(stamp)
             else:
-                return False
-        except (IndexError, ValueError, KeyError):
-            return False
-        if key in self._pid_lines:
-            self._pid_lines.clear()
-        self._pid_lines[key] = values
-        if len(self._pid_lines) == 4:
-            axes = ('Roll', 'Pitch', 'Yaw')
-            gains = [self._pid_lines[axis][k] for k in range(3) for axis in axes]
-            self.root.after(0, self._update_pid_display, *gains, self._pid_lines['Rate Limit'])
-            self._pid_lines.clear()
-        return True
+                self._text(item, stamp)
 
-    def simulate_data_thread(self):
-        """模拟ANO协议数据生成线程，无硬件时测试"""
-        while self.is_thread_running and self.simulate_mode:
-            try:
-                # 生成平滑的随机姿态角，适配修正后的旋转方向
-                self.euler_angles['roll'] = np.clip(self.euler_angles['roll'] + random.uniform(-1.5, 1.5), -45, 45)
-                self.euler_angles['pitch'] = np.clip(self.euler_angles['pitch'] + random.uniform(-1.2, 1.2), -45, 45)
-                self.euler_angles['yaw'] += random.uniform(-0.8, 0.8)
-                # 偏航角归一化
-                if self.euler_angles['yaw'] > 180:
-                    self.euler_angles['yaw'] -= 360
-                elif self.euler_angles['yaw'] < -180:
-                    self.euler_angles['yaw'] += 360
-
-                # 模拟IMU传感器数据
-                self.imu_raw['acc'] = [
-                    random.uniform(-0.2, 0.2),
-                    random.uniform(-0.2, 0.2),
-                    random.uniform(0.8, 1.2)
-                ]
-                self.imu_raw['gyro'] = [
-                    random.uniform(-5, 5),
-                    random.uniform(-5, 5),
-                    random.uniform(-3, 3)
-                ]
-
-                # 模拟遥控通道
-                self.update_rc_channels(simulate=True)
-                # 记录数据
-                self.append_data_log()
-                time.sleep(0.05)
-            except Exception:
-                time.sleep(0.1)
-
-    def update_rc_channels(self, simulate=False):
-        """更新遥控通道数据，模拟模式随机波动"""
-        if simulate:
-            for i in range(14):
-                # 遥控器通道正常范围1000-2000，中位1500
-                self.rc_channels[i] = int(np.clip(self.rc_channels[i] + random.randint(-10, 10), 1000, 2000))
-
-    def append_data_log(self):
-        """追加数据到记录列表"""
-        if not self.is_recording:
+    def _text(self, line, stamp):
+        if self.parse_pid_response(line):
             return
-        current_time = time.time() - self.record_start_time
-        log_data = {
-            'time': round(current_time, 2),
-            'roll': round(self.euler_angles['roll'], 2),
-            'pitch': round(self.euler_angles['pitch'], 2),
-            'yaw': round(self.euler_angles['yaw'], 2),
-            'acc_x': round(self.imu_raw['acc'][0], 3),
-            'acc_y': round(self.imu_raw['acc'][1], 3),
-            'acc_z': round(self.imu_raw['acc'][2], 3),
-            'gyro_x': round(self.imu_raw['gyro'][0], 2),
-            'gyro_y': round(self.imu_raw['gyro'][1], 2),
-            'gyro_z': round(self.imu_raw['gyro'][2], 2),
-            'shock': self.shock_status,
-            'rc_channels': self.rc_channels.copy()
-        }
-        self.data_log.append(log_data)
+        if "Rejected:" in line:
+            self.pending = None
+            self.tune_state.config(text="写入被拒绝，请检查锁定状态和参数。", fg=layout.PINK)
+            self.log_message(line, True)
+            self._buttons()
+            return
+        if "Updated fc_rates" in line and self.pending and stamp >= self.pending[1]:
+            self.ack = True
+            self.log_message("飞控已接收整组命令，正在核对回读。")
+        fields = re.findall(r"([a-z_]+)=(\d{1,10})\b", line)
+        if fields and self.probe_start <= stamp <= self.probe_start + 2 and self.probe_start:
+            allowed = set(self.diag_fields) | {
+                "period_cycles",
+                "mode",
+                "armed",
+                "nav",
+                "heading",
+                "hold_blocked",
+            }
+            for key, val in fields:
+                if key in allowed:
+                    self.diagnostics[key] = int(val)
+            self._draw_status()
+        self.log_message(line, notice=False)
+
+    def _draw_status(self):
+        status = self.diagnostics
+        value = status.get("period_cycles")
+        timed = ("max_cycles", "wake_max", "jitter_max", "response_max")
+        for key, field in self.diag_fields.items():
+            if key not in status:
+                continue
+            n = status[key]
+            if key in timed:
+                text = f"{125 * n / value:.1f} µs" if value else f"{n} cyc"
+                alert = bool(value and n > value)
+            else:
+                text, alert = str(n), bool(n)
+            field.config(text=text, fg=layout.AMBER if alert else layout.INK)
+        complete = all(k in status for k in self.diag_fields) and bool(value)
+        self.probe_time.config(
+            text=datetime.now().strftime("%H:%M:%S") + ("  快照" if complete else "  部分字段"),
+            fg=layout.CYAN if complete else layout.AMBER,
+        )
+
+    def _send(self, command):
+        if self.session and self.is_connected:
+            try:
+                self.session.send(command)
+                return True
+            except OSError as exc:
+                self.log_message(str(exc), True)
+        return False
+
+    def query_status(self):
+        if self._send("fc_status\r\n"):
+            self.probe_start = time.monotonic()
+            self.diagnostics.clear()
+            self.probe_time.config(text="等待读取")
+            for field in self.diag_fields.values():
+                field.config(text="—", fg=layout.MUTED)
+
+    def mark_edit(self, event=None):
+        self.editing = True
+        self.tune_state.config(text="编辑中，自动回读不会覆盖输入。", fg=layout.AMBER)
+
+    def restore(self):
+        if self._last_pid and not self.pending:
+            self.editing = False
+            self._update_pid_display(*self._last_pid, force=True)
+
+    def query_pid_params(self):
+        if self._send("fc_show_rate_params\r\n"):
+            self._pid_lines.clear()
+            self.log_message("已请求飞控参数，编辑中的输入保持不变。")
+
+    def _update_pid_display(self, *params, force=False):
+        if not all(0 <= v <= 3.2767 for v in params[:9]) or not 1 <= params[9] <= 2000:
+            return
+        changed = self._last_pid != params
+        self._last_pid = params
+        self.pid_time = time.monotonic()
+        if not hasattr(self, "current_params_label"):
+            return
+        values = [f"{n:.4f}" for n in params[:9]] + [f"{params[9]:.0f}"]
+        expected = getattr(self, "pending", None)
+        match = (
+            expected
+            and self.ack
+            and tuple(round(n * 10000) for n in params[:9]) + (int(params[9]),) == expected[0]
+        )
+        if match:
+            self.pending = None
+            self.editing = False
+            self._buttons()
+            self.log_message("整组 PID 回读一致。")
+        if not getattr(self, "editing", False) and (changed or match or force):
+            for name, value in zip(PID_FIELDS, values):
+                field = getattr(self, name)
+                field.delete(0, "end")
+                field.insert(0, value)
+        rows = ["飞控回读"] + [
+            term + "    " + "    ".join(values[i : i + 3])
+            for term, i in zip(("Kp", "Ki", "Kd"), (0, 3, 6))
+        ]
+        self.current_params_label.config(text="\n".join(rows + [f"上限   {values[9]} °/s"]))
+        if hasattr(self, "tune_state"):
+            if not self.editing and not self.pending:
+                self.tune_state.config(text="已收到飞控参数", fg=layout.CYAN)
+            self._buttons()
+
+    def send_tune_params(self):
+        if self.pending or not self._last_pid:
+            return
+        try:
+            cmd, scaled = rate_packet([getattr(self, k).get() for k in PID_FIELDS])
+        except ValueError as exc:
+            self.log_message(str(exc), True)
+            return
+        if time.monotonic() - self.pid_time >= 3:
+            self.log_message("回读已过期，请先重新读取飞控参数。", True)
+            return
+        if self._send(cmd):
+            self.ack = False
+            self.pending = scaled, time.monotonic()
+            self.tune_state.config(text="已发送，等待整组回读确认。", fg=layout.AMBER)
+            self._buttons()
+            self._send("fc_show_rate_params\r\n")
 
     def toggle_recording(self):
-        """切换数据记录状态，保存为CSV文件"""
-        if not self.is_connected:
-            messagebox.showwarning("提示", "请先连接串口或开启模拟模式")
-            return
+        if self.recorder:
+            self.recorder.close()
+        elif self.is_connected:
+            from tkinter.filedialog import asksaveasfilename
 
-        self.is_recording = not self.is_recording
-        if self.is_recording:
-            self.record_btn.config(text="停止记录")
-            self.record_start_time = time.time()
-            self.data_log.clear()
-            self.log_message("开始记录ANO协议飞行数据...")
+            name = asksaveasfilename(
+                parent=self.root,
+                title="选择新的 CSV 文件",
+                defaultextension=".csv",
+                initialfile=datetime.now().strftime("moon-%Y%m%d-%H%M%S.csv"),
+                filetypes=[("CSV", "*.csv")],
+            )
+            if name and self.is_connected:
+                self.recorder = Recorder(name)
+                self.record_start = time.monotonic()
+                self.log_message("已开始记录，按姿态样本同步保存。")
+        self._buttons()
+
+    def _metrics_update(self, now):
+        if now - self.rate_at >= 0.9:
+            self.rate = round((self.total - self.frame_base) / (now - self.rate_at))
+            self.frame_base, self.rate_at = self.total, now
+        self.clock.config(text=datetime.now().strftime("%H:%M:%S"))
+        last = max(self.stamps.values(), default=None)
+        if self.simulate_mode:
+            state = "仅模拟  ·  无串口输出"
+        elif not self.is_connected:
+            state = "等待连接"
+        elif not last:
+            state = "串口已打开  ·  等待 ANO 帧"
         else:
-            self.record_btn.config(text="开始记录")
-            self.log_message(f"停止记录，共采集{len(self.data_log)}条数据")
-            # 保存为CSV文件
-            if self.data_log:
-                self.save_data_to_csv()
-
-    def save_data_to_csv(self):
-        """将记录的数据保存为CSV文件"""
-        try:
-            filename = f"ANO飞控数据_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-            with open(filename, 'w', newline='', encoding='utf-8-sig') as f:
-                # CSV表头
-                headers = ['时间(s)', 'Roll(°)', 'Pitch(°)', 'Yaw(°)',
-                           'AccX(g)', 'AccY(g)', 'AccZ(g)',
-                           'GyroX(°/s)', 'GyroY(°/s)', 'GyroZ(°/s)', '震动状态']
-                headers += [f'CH{i+1}' for i in range(14)]
-                writer = csv.DictWriter(f, fieldnames=headers)
-                writer.writeheader()
-
-                # 写入数据
-                for data in self.data_log:
-                    row = {
-                        '时间(s)': data['time'],
-                        'Roll(°)': data['roll'],
-                        'Pitch(°)': data['pitch'],
-                        'Yaw(°)': data['yaw'],
-                        'AccX(g)': data['acc_x'],
-                        'AccY(g)': data['acc_y'],
-                        'AccZ(g)': data['acc_z'],
-                        'GyroX(°/s)': data['gyro_x'],
-                        'GyroY(°/s)': data['gyro_y'],
-                        'GyroZ(°/s)': data['gyro_z'],
-                        '震动状态': data['shock']
-                    }
-                    for i in range(14):
-                        row[f'CH{i+1}'] = data['rc_channels'][i]
-                    writer.writerow(row)
-            self.log_message(f"数据已保存至：{filename}")
-        except Exception as e:
-            self.log_message(f"保存数据失败：{str(e)}")
-
-    def update_3d_attitude(self):
-        """优化升级3D无人机姿态可视化，替换简陋模型为精致穿越机模型
-        新增：中心机身、加粗机臂、前后区分、螺旋桨模块、机头方向箭头
-        优化：配色区分、线条粗细、姿态旋转逻辑，修正俯仰横滚方向，贴合真实穿越机操控直觉
-        核心修正：反转Pitch、Roll旋转矩阵符号，抬俯仰显示抬头，横滚方向匹配操控
-        """
-        self.init_3d_plot()
-        # 角度转弧度，核心修正：反转俯仰Pitch、横滚Roll角度，匹配操控直觉
-        # 原角度为负转正、正转负，解决抬头变低头、横滚反向问题
-        roll = np.radians(-self.euler_angles['roll'])
-        pitch = np.radians(-self.euler_angles['pitch'])
-        yaw = np.radians(self.euler_angles['yaw'])
-
-        # 优化后的穿越机尺寸参数，比例更协调
-        arm_length = 1.6       # 机臂长度
-        arm_thick = 2.5        # 机臂线条粗细
-        body_radius = 0.3      # 中心机身半径
-        prop_radius = 0.5      # 螺旋桨半径
-        body_height = 1.0      # 中心机身高度
-
-        # 旋转矩阵计算，修正旋转方向后保持原有姿态旋转顺序不变
-        R_roll = np.array([[1, 0, 0],
-                           [0, np.cos(roll), -np.sin(roll)],
-                           [0, np.sin(roll), np.cos(roll)]])
-        R_pitch = np.array([[np.cos(pitch), 0, np.sin(pitch)],
-                            [0, 1, 0],
-                            [-np.sin(pitch), 0, np.cos(pitch)]])
-        R_yaw = np.array([[np.cos(yaw), -np.sin(yaw), 0],
-                          [np.sin(yaw), np.cos(yaw), 0],
-                          [0, 0, 1]])
-        # 总旋转矩阵：偏航→俯仰→横滚，符合无人机标准姿态旋转顺序
-        R = R_yaw @ R_pitch @ R_roll
-
-        # 1. 绘制中心机身主体（立方体，模拟飞控核心板）
-        body_points = np.array([
-            [-body_radius, -body_radius, 0],
-            [body_radius, -body_radius, 0],
-            [body_radius, body_radius, 0],
-            [-body_radius, body_radius, 0],
-            [-body_radius, -body_radius, body_height],
-            [body_radius, -body_radius, body_height],
-            [body_radius, body_radius, body_height],
-            [-body_radius, body_radius, body_height]
-        ])
-        rotated_body = (R @ body_points.T).T
-        # 绘制机身边框
-        body_edges = [
-            [0,1], [1,2], [2,3], [3,0],
-            [4,5], [5,6], [6,7], [7,4],
-            [0,4], [1,5], [2,6], [3,7]
-        ]
-        for edge in body_edges:
-            self.ax_3d.plot(
-                [rotated_body[edge[0], 0], rotated_body[edge[1], 0]],
-                [rotated_body[edge[0], 1], rotated_body[edge[1], 1]],
-                [rotated_body[edge[0], 2], rotated_body[edge[1], 2]],
-                color='#2C3E50', linewidth=3
-            )
-
-        # 2. 绘制四根机臂，区分前后机臂颜色，加粗线条
-        # 机臂端点定义：前左、前右、后左、后右
-        arm_endpoints = np.array([
-            [arm_length, 0, body_height/2],   # 前右
-            [-arm_length, 0, body_height/2],  # 后左
-            [0, arm_length, body_height/2],   # 右前
-            [0, -arm_length, body_height/2]   # 左后
-        ])
-        rotated_arms = (R @ arm_endpoints.T).T
-        body_center = np.array([0, 0, body_height/2])
-        rotated_center = (R @ body_center.T).T
-
-        # 机臂配色：前机臂红色，后机臂蓝色，区分方向
-        arm_colors = ['#E74C3C', '#3498DB', '#1ABC9C', '#9B59B6']
-        for i in range(4):
-            self.ax_3d.plot(
-                [rotated_center[0], rotated_arms[i, 0]],
-                [rotated_center[1], rotated_arms[i, 1]],
-                [rotated_center[2], rotated_arms[i, 2]],
-                color=arm_colors[i], linewidth=arm_thick
-            )
-
-        # 3. 绘制螺旋桨模块，每根机臂末端一个螺旋桨
-        prop_colors = ['#FF5733', '#33A1FF', '#33FF57', '#FF33A6']
-        for i in range(4):
-            prop_center = rotated_arms[i]
-            # 螺旋桨十字叶片
-            prop_blades = np.array([
-                [prop_radius, 0, 0], [-prop_radius, 0, 0],
-                [0, prop_radius, 0], [0, -prop_radius, 0]
-            ])
-            rotated_blades = (R @ prop_blades.T).T + prop_center
-            self.ax_3d.plot(
-                [rotated_blades[0,0], rotated_blades[1,0]],
-                [rotated_blades[0,1], rotated_blades[1,1]],
-                [rotated_blades[0,2], rotated_blades[1,2]],
-                color=prop_colors[i], linewidth=2
-            )
-            self.ax_3d.plot(
-                [rotated_blades[2,0], rotated_blades[3,0]],
-                [rotated_blades[2,1], rotated_blades[3,1]],
-                [rotated_blades[2,2], rotated_blades[3,2]],
-                color=prop_colors[i], linewidth=2
-            )
-
-        # 4. 绘制机头方向箭头，明确无人机前方，避免姿态混淆
-        arrow_start = rotated_center
-        arrow_end = (R @ np.array([arm_length*0.8, 0, body_height/2]).T).T
-        self.ax_3d.plot(
-            [arrow_start[0], arrow_end[0]],
-            [arrow_start[1], arrow_end[1]],
-            [arrow_start[2], arrow_end[2]],
-            color='#F1C40F', linewidth=4, linestyle='-'
+            state = f"{self.rate} 帧/s    ·    最新数据 {max(0, round(1000 * (now - last)))} ms 前"
+        self.link_label.config(
+            text=state, fg=layout.AMBER if last and now - last > 0.5 else layout.MUTED
         )
-        # 箭头尖端
-        self.ax_3d.scatter(arrow_end[0], arrow_end[1], arrow_end[2], color='#F1C40F', s=50)
+        s = self.session
+        line = f"校验或格式异常 {s.rejected}    界面丢弃 {s.dropped}" if s else "Moon Flight   /   ANO"
+        if self.recorder:
+            line += f"     CSV  {self.recorder.count} 行"
+        self.counter.config(text=line)
+        if self.probe_start and now - self.probe_start > 2:
+            if not self.diagnostics:
+                self.probe_time.config(text="读取超时，请重试", fg=layout.AMBER)
+            self.probe_start = 0
+        if self.is_connected and self._last_pid and now - self.pid_time >= 3 and not self.pending:
+            self.write_btn.config(state="disabled", bg=layout.TINT)
+            self.tune_state.config(text="回读已过期，请重新读取。", fg=layout.AMBER)
+        if self.pending and now - self.pending[1] > 3:
+            self.pending = None
+            self.tune_state.config(text="未确认写入，请重新读取。", fg=layout.PINK)
+            self.log_message("未收到匹配的整组参数。请核对固件版本和飞控回读。", True)
+            self._buttons()
 
-        # 强制刷新画布，提升渲染流畅度
-        self.canvas_3d.draw()
+    def _attitude(self, now):
+        a = self.euler_angles
+        self.craft.render((a["roll"], a["pitch"], a["yaw"]), self.fresh(3, now))
 
-    def update_2d_curve(self):
-        """更新陀螺仪原始数据曲线（替代四元数曲线）"""
-        current_time = time.time() - self.start_plot_time
-        gyro_data = self.imu_raw['gyro']
-        # 追加最新陀螺仪数据（原始值已经是 *100 后的 deg/s）
-        # deque maxlen自动限制长度，无需手动pop(0)
-        self.time_history.append(current_time)
-        self.roll_history.append(gyro_data[0])  # GyroX
-        self.pitch_history.append(gyro_data[1])  # GyroY
-        self.yaw_history.append(gyro_data[2])    # GyroZ
+    def update_display(self, now=None, *, render_attitude=True):
+        now = time.monotonic() if now is None else now
+        if self.current_view == "log":
+            return
+        if self.current_view == "tune":
+            if self.manual is not None and self.history and self.manual < self.history[0][0]:
+                self.pan(0)
+            self.tune_plot.render(
+                self.history, self.mode, float(self.span.get()), self.manual or now, self.limit
+            )
+            return
+        if render_attitude:
+            self._attitude(now)
+        att = self.fresh(3, now)
+        self.att_state.config(
+            text="相对航向" if att else "姿态未更新", fg=layout.MUTED if att else layout.AMBER
+        )
+        for item, key in zip(self.angles, ("roll", "pitch", "yaw")):
+            item.config(text=f"{self.euler_angles[key]:+.1f}°" if att else "—")
+        for i, item in enumerate(self.imu_labels):
+            v = self.imu_raw["acc" if i < 3 else "gyro"][i % 3]
+            item.config(text=(f"{v:.3f}" if i < 3 else f"{v:.1f}") if self.fresh(1, now) else "—")
+        gps = self.gps_data
+        fix = gps["fix_sta"] if self.fresh(48, now) else 0
+        xy = fix in (2, 3, 4)
+        z = fix in (3, 4)
+        self.gps_fix_label.config(
+            text=GPS_FIX_LABELS.get(fix, "未知"), fg=layout.CYAN if z else layout.MUTED
+        )
+        self.gps_snum_label.config(text=str(gps["s_num"]) if self.fresh(48, now) else "—")
+        self.gps_lat_label.config(text=f"{gps['lat'] / 1e7:.6f} °" if xy else "—")
+        self.gps_lng_label.config(text=f"{gps['lng'] / 1e7:.6f} °" if xy else "—")
+        self.gps_alt_label.config(text=f"{gps['alt_gps'] / 1000:.1f} m" if z else "—")
+        self.gps_speed.config(
+            text=f"{math.hypot(gps['n_spe'], gps['e_spe']) / 100:.2f} m/s" if xy else "—"
+        )
+        self.gps_vertical.config(text=f"{-gps['d_spe'] / 100:+.2f} m/s" if z else "—")
+        bar = self.sensor_data
+        valid = self.fresh(2, now) and not bar["bar_sta"]
+        blank = "无效" if self.fresh(2, now) else "—"
+        self.alt_label.config(text=f"{bar['alt_bar'] / 100:.2f} m" if valid else blank)
+        self.temp_label.config(text=f"{bar['temp']:.1f} °C" if valid else blank)
+        rc = self.fresh(64, now)
+        self.rc.render(self.rc_channels, rc, self.fresh(65, now))
+        throttle = min(100, max(0, round((self.rc_channels[2] + 1000) / 20)))
+        self.rc_label.config(text=f"油门  {throttle} %" if rc else "等待通道数据")
+        self.plot.render(self.history, self.mode, 10, now)
 
-        # 更新曲线数据
-        self.line_q0.set_data(self.time_history, self.roll_history)
-        self.line_q1.set_data(self.time_history, self.pitch_history)
-        self.line_q2.set_data(self.time_history, self.yaw_history)
-        # 动态调整X轴范围
-        self.ax_2d.set_xlim(max(0, current_time - self.max_history * 0.05), current_time)
-        # 自动调整Y轴范围以放大显示
-        if self.roll_history:
-            y_min = min(min(self.roll_history), min(self.pitch_history), min(self.yaw_history)) * 1.2
-            y_max = max(max(self.roll_history), max(self.pitch_history), max(self.yaw_history)) * 1.2
-            self.ax_2d.set_ylim(y_min, y_max)
-        self.canvas_2d.draw()
+    def step(self, now):
+        self._receive(now)
+        if self.recorder and not self.recorder.worker.is_alive():
+            r, self.recorder = self.recorder, None
+            self.log_message(
+                f"记录失败，{r.error}" if r.error else f"已保存 {r.count} 行至 {r.path.name}",
+                bool(r.error),
+            )
+            self._buttons()
+        if self.is_connected and self._samples.due(now):
+            if self.simulate_mode:
+                self.simulate(now)
+            if self.simulate_mode or not self.fresh(3, now):
+                self.sample(now)
+        if self.current_view == "main" and self._refresh.due(now):
+            self._attitude(now)
+        if self._values.due(now):
+            self.update_display(now, render_attitude=False)
+        if self._metrics.due(now):
+            self._metrics_update(now)
 
-    def update_imu_curve(self):
-        """更新IMU原始数据波形曲线"""
-        current_time = time.time() - self.start_plot_time
-        # 追加最新数据
-        # deque maxlen自动限制长度，无需手动pop(0)
-        acc_data = self.imu_raw['acc']
-        gyro_data = self.imu_raw['gyro']
-        self.acc_x_history.append(acc_data[0])
-        self.acc_y_history.append(acc_data[1])
-        self.acc_z_history.append(acc_data[2])
-        self.gyro_x_history.append(gyro_data[0])
-        self.gyro_y_history.append(gyro_data[1])
-        self.gyro_z_history.append(gyro_data[2])
-
-        # 更新曲线数据
-        self.line_acc_x.set_data(self.time_history, self.acc_x_history)
-        self.line_acc_y.set_data(self.time_history, self.acc_y_history)
-        self.line_acc_z.set_data(self.time_history, self.acc_z_history)
-        self.line_gyro_x.set_data(self.time_history, self.gyro_x_history)
-        self.line_gyro_y.set_data(self.time_history, self.gyro_y_history)
-        self.line_gyro_z.set_data(self.time_history, self.gyro_z_history)
-
-        # 动态调整X轴范围
-        self.ax_imu.set_xlim(max(0, current_time - self.max_history * 0.05), current_time)
-        # 自动调整Y轴范围
-        if self.acc_x_history:
-            all_acc = self.acc_x_history + self.acc_y_history + self.acc_z_history
-            all_gyro = self.gyro_x_history + self.gyro_y_history + self.gyro_z_history
-            y_min = min(min(all_acc), min(all_gyro)) * 1.2
-            y_max = max(max(all_acc), max(all_gyro)) * 1.2
-            self.ax_imu.set_ylim(y_min, y_max)
-        self.canvas_imu.draw()
-
-    def update_tune_curves(self):
-        """更新调参窗口的波形曲线（只绘制当前显示的波形）"""
-        current_time = time.time() - self.start_plot_time
-        wave_type = self.wave_type.get()
-
-        # 角速度数据（放大显示）
-        gyro_data = self.imu_raw['gyro']
-        if not hasattr(self, 'gyro_t_history'):
-            self.gyro_t_history = {
-                'x': deque(maxlen=self.max_history),
-                'y': deque(maxlen=self.max_history),
-                'z': deque(maxlen=self.max_history)
-            }
-            self.time_t_history = deque(maxlen=self.max_history)
-
-        self.time_t_history.append(current_time)
-        self.gyro_t_history['x'].append(gyro_data[0])
-        self.gyro_t_history['y'].append(gyro_data[1])
-        self.gyro_t_history['z'].append(gyro_data[2])
-
-        # deque maxlen自动限制长度，无需手动pop(0)
-
-        # 只绘制当前选中的波形
-        if wave_type == "gyro":
-            # 更新角速度曲线
-            self.gyro_t_x.set_data(self.time_t_history, self.gyro_t_history['x'])
-            self.gyro_t_y.set_data(self.time_t_history, self.gyro_t_history['y'])
-            self.gyro_t_z.set_data(self.time_t_history, self.gyro_t_history['z'])
-            # 只有在非手动拖动状态下才自动滚动
-            if not getattr(self, 'tune_pan_manual', False):
-                self.ax_gyro_tune.set_xlim(max(0, current_time - 5), current_time)
-            self.canvas_gyro_tune.draw()
-        elif wave_type == "angle":
-            # 角度数据
-            if not hasattr(self, 'angle_t_history'):
-                self.angle_t_history = {
-                    'roll': deque(maxlen=self.max_history),
-                    'pitch': deque(maxlen=self.max_history),
-                    'yaw': deque(maxlen=self.max_history)
-                }
-
-            self.angle_t_history['roll'].append(self.euler_angles['roll'])
-            self.angle_t_history['pitch'].append(self.euler_angles['pitch'])
-            self.angle_t_history['yaw'].append(self.euler_angles['yaw'])
-
-            # deque maxlen自动限制长度，无需手动pop(0)
-
-            # 更新角度曲线
-            self.angle_t_roll.set_data(self.time_t_history, self.angle_t_history['roll'])
-            self.angle_t_pitch.set_data(self.time_t_history, self.angle_t_history['pitch'])
-            self.angle_t_yaw.set_data(self.time_t_history, self.angle_t_history['yaw'])
-            if not getattr(self, 'tune_pan_manual', False):
-                self.ax_angle_tune.set_xlim(max(0, current_time - 5), current_time)
-            self.canvas_angle_tune.draw()
-        elif wave_type == "alt":
-            # 高度数据（气压计）
-            alt_data = self.sensor_data['alt_bar']
-            # deque maxlen自动限制长度，无需手动pop(0)
-            self.alt_history.append(alt_data)
-
-            # 更新高度曲线
-            self.alt_t_data.set_data(self.time_t_history, self.alt_history)
-            if not getattr(self, 'tune_pan_manual', False):
-                self.ax_alt_tune.set_xlim(max(0, current_time - 5), current_time)
-            # 自动调整高度Y轴范围
-            if self.alt_history:
-                y_min = min(self.alt_history) * 0.9
-                y_max = max(self.alt_history) * 1.1
-                if y_min == y_max:
-                    y_min -= 50
-                    y_max += 50
-                self.ax_alt_tune.set_ylim(y_min, y_max)
-            self.canvas_alt_tune.draw()
-
-    def update_display(self):
-        """定时刷新GUI界面数据"""
+    def _pump(self):
+        self._job = None
         try:
-            if self.is_connected:
-                # 更新姿态角数值
-                for angle in ['roll', 'pitch', 'yaw']:
-                    self.attitude_labels[angle].config(text=f"{self.euler_angles[angle]:.2f}")
-
-                # 更新遥控通道
-                for i in range(14):
-                    self.rc_labels[i].config(text=str(self.rc_channels[i]))
-
-                # 更新传感器数据
-                acc_data = self.imu_raw['acc']
-                gyro_data = self.imu_raw['gyro']
-                for i in range(3):
-                    self.acc_labels[i].config(text=f"{acc_data[i]:.3f}")
-                    self.gyro_labels[i].config(text=f"{gyro_data[i]:.2f}")
-
-                # 更新气压计和温度数据
-                bar_ok = self.sensor_data['bar_sta'] == 0
-                self.alt_label.config(text=f"{self.sensor_data['alt_bar']} cm" if bar_ok else '无效')
-                self.temp_label.config(text=f"{self.sensor_data['temp']:.1f} °C" if bar_ok else '无效')
-
-                # 更新GPS数据
-                fix_sta = self.gps_data['fix_sta']
-                position_ok = fix_sta in (2, 3, 4)
-                fix_text = GPS_FIX_LABELS.get(fix_sta, "未知")
-                self.gps_fix_label.config(text=fix_text)
-                self.gps_snum_label.config(text=str(self.gps_data['s_num']))
-                # 经纬度: 1e-7度转换为度
-                lat_deg = self.gps_data['lat'] / 1e7
-                lng_deg = self.gps_data['lng'] / 1e7
-                self.gps_lat_label.config(text=f"{lat_deg:.6f} °" if position_ok else "—")
-                self.gps_lng_label.config(text=f"{lng_deg:.6f} °" if position_ok else "—")
-                # GPS高度: mm转m
-                alt_m = self.gps_data['alt_gps'] / 1000.0
-                self.gps_alt_label.config(text=f"{alt_m:.1f} m" if fix_sta in (3, 4) else "—")
-                # 速度: cm/s
-                n_spe = self.gps_data['n_spe']
-                e_spe = self.gps_data['e_spe']
-                d_spe = self.gps_data['d_spe']
-                self.gps_spd_label.config(text=f"N:{n_spe} E:{e_spe} D:{d_spe} cm/s" if position_ok else "—")
-
-                # 更新遥杆位置可视化（通道值范围 -1000 ~ 1000）
-                if len(self.rc_channels) >= 4:
-                    roll_val = self.rc_channels[0]   # 横滚 -1000~1000
-                    pitch_val = self.rc_channels[1]  # 俯仰 -1000~1000
-                    thr_val = self.rc_channels[2]    # 油门 -1000~1000
-                    yaw_val = self.rc_channels[3]    # 偏航 -1000~1000
-
-                    # 摇杆中心位置
-                    left_x, left_y = 20, 10
-                    right_x, right_y = 130, 10
-                    box_size = 110
-                    left_center_x = left_x + box_size // 2
-                    left_center_y = left_y + box_size // 2
-                    right_center_x = right_x + box_size // 2
-                    right_center_y = right_y + box_size // 2
-
-                    # 左手摇杆: 水平=偏航(YAW), 垂直=油门(THR)
-                    # 值范围 -1000~1000，映射到 -40~40 像素偏移
-                    yaw_offset = int(yaw_val / 1000.0 * 40)
-                    thr_offset = -int(thr_val / 1000.0 * 40)  # 油门向上推为正，图像向上为负
-                    new_left_x = left_center_x + yaw_offset
-                    new_left_y = left_center_y + thr_offset
-                    self.stick_canvas.coords(self.left_stick_dot, new_left_x-8, new_left_y-8, new_left_x+8, new_left_y+8)
-
-                    # 右手摇杆: 水平=横滚(ROLL), 垂直=俯仰(PITCH)
-                    roll_offset = int(roll_val / 1000.0 * 40)
-                    pitch_offset = -int(pitch_val / 1000.0 * 40)  # 俯仰向上推为正，图像向上为负
-                    new_right_x = right_center_x + roll_offset
-                    new_right_y = right_center_y + pitch_offset
-                    self.stick_canvas.coords(self.right_stick_dot, new_right_x-8, new_right_y-8, new_right_x+8, new_right_y+8)
-
-                    # 根据油门值改变左手摇杆颜色 (油门值范围 -1000~1000)
-                    # -1000=最低油门, 1000=最高油门
-                    thr_ratio = (thr_val + 1000) / 2000.0
-                    if thr_ratio < 0.3:
-                        stick_color = "#27AE60"
-                    elif thr_ratio < 0.7:
-                        stick_color = "#F39C12"
-                    else:
-                        stick_color = "#E74C3C"
-                    self.stick_canvas.itemconfig(self.left_stick_dot, fill=stick_color)
-
-                # 更新可视化图形
-                self.update_3d_attitude()
-                self.update_2d_curve()
-
-                # 调参窗口波形更新
-                if self.current_view == "tune" and hasattr(self, 'tune_initialized'):
-                    self.update_tune_curves()
-
-        except Exception as e:
-            self.log_message(f"GUI更新错误: {e}")
-
-        # 定时刷新，200ms刷新一次（降低频率避免GUI卡死）
-        self.root.after(200, self.update_display)
+            self.step(time.monotonic())
+        except Exception as exc:  # noqa: BLE001 - keep the single Tk timer alive and report the failure
+            now = time.monotonic()
+            if now - self.last_failure >= 1:
+                self.log_message(f"界面更新异常 {type(exc).__name__}  {exc}", True)
+                self.last_failure = now
+        finally:
+            if not self.closing:
+                self._job = self.root.after(8 if self.is_connected else 40, self._pump)
 
     def on_close(self):
-        """关闭窗口时的清理操作"""
-        try:
-            self.is_thread_running = False
-            self.is_recording = False
-            if self.serial_port and self.serial_port.is_open:
-                self.serial_port.close()
-            self.log_message("地面站已关闭")
-            self.root.destroy()
-        except:
-            self.root.destroy()
+        if self.closing:
+            return
+        self.closing = True
+        if self._job:
+            self.root.after_cancel(self._job)
+            self._job = None
+        if self.session:
+            self.session.close()
+        if self.recorder:
+            self.recorder.close()
+        self.root.destroy()
 
     def run(self):
-        """启动地面站长程序"""
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.mainloop()
 
 
 if __name__ == "__main__":
-    # 启动程序
-    ground_station = DroneGroundStation()
-    ground_station.run()
+    app = DroneGroundStation()
+    if "--demo" in sys.argv:
+        app.toggle_simulate()
+    app.run()

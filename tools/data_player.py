@@ -7,15 +7,48 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext
 import csv
-import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import math
+import time
+from bisect import bisect_right
+from statistics import fmean
 from datetime import datetime
 import os
 
-# 设置中文字体
-plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS']
-plt.rcParams['axes.unicode_minus'] = False
+REQUIRED = ('timestamp', 'roll', 'pitch', 'yaw')
+LEGACY = {'时间(s)': 'timestamp', '时间戳': 'timestamp', 'time': 'timestamp',
+          'roll(°)': 'roll', 'pitch(°)': 'pitch', 'yaw(°)': 'yaw',
+          **{f'acc{a}(g)': f'acc_{a}' for a in 'xyz'},
+          **{f'gyro{a}(°/s)': f'gyro_{a}' for a in 'xyz'}}
+IMU = tuple(f'{sensor}_{a}' for sensor in ('acc', 'gyro') for a in 'xyz')
+
+
+def _number(value):
+    try:
+        n = float(value)
+        return n if math.isfinite(n) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def read_recording(filename):
+    """兼容旧版带单位的 CSV 和新版 Recorder。可选传感器缺失时保留姿态。"""
+    rows, skipped = [], 0
+    with open(filename, encoding='utf-8-sig', newline='') as csvfile:
+        reader = csv.DictReader(csvfile)
+        names = [name.strip().lower() for name in reader.fieldnames or ()]
+        reader.fieldnames = [LEGACY.get(name, name) for name in names]
+        if not all(reader.fieldnames.count(key) == 1 for key in REQUIRED):
+            raise ValueError('需要唯一的时间、横滚、俯仰、偏航四列')
+        for raw in reader:
+            row = {key: _number(raw.get(key)) for key in REQUIRED + IMU}
+            if (any(row[key] is None for key in REQUIRED)
+                    or (rows and row['timestamp'] < rows[-1]['timestamp'])):
+                skipped += 1
+                continue
+            rows.append(row)
+    if not rows:
+        raise ValueError('未找到有效的姿态记录')
+    return rows, skipped
 
 class DataPlayer:
     def __init__(self):
@@ -23,11 +56,18 @@ class DataPlayer:
         self.current_index = 0
         self.is_playing = False
         self.play_speed = 1.0
+        self._timer = None
+        self._position = 0.0
+        self.time_data = []
 
         self.setup_gui()
 
     def setup_gui(self):
         """设置GUI界面"""
+        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS']
+        plt.rcParams['axes.unicode_minus'] = False
         self.root = tk.Tk()
         self.root.title("飞行数据回放工具")
         self.root.geometry("1200x800")
@@ -57,7 +97,7 @@ class DataPlayer:
         ttk.Label(control_frame, text="播放速度:").grid(row=0, column=4, padx=5, pady=5)
         self.speed_var = tk.StringVar(value="1.0")
         speed_combo = ttk.Combobox(control_frame, textvariable=self.speed_var,
-                                  values=["0.25", "0.5", "1.0", "2.0", "4.0"], width=5)
+                                  values=["0.25", "0.5", "1.0", "2.0", "4.0"], width=5, state="readonly")
         speed_combo.grid(row=0, column=5, padx=5, pady=5)
         speed_combo.bind('<<ComboboxSelected>>', self.update_play_speed)
 
@@ -121,10 +161,6 @@ class DataPlayer:
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
         # 初始化曲线
-        self.time_data = []
-        self.roll_data = []
-        self.pitch_data = []
-        self.yaw_data = []
         self.current_line = None
 
         # 底部信息
@@ -136,6 +172,8 @@ class DataPlayer:
 
     def load_data_file(self):
         """加载数据文件"""
+        if self.is_playing:
+            self.toggle_playback()
         filename = filedialog.askopenfilename(
             title="选择数据文件",
             filetypes=[("CSV文件", "*.csv"), ("所有文件", "*.*")]
@@ -143,29 +181,16 @@ class DataPlayer:
 
         if filename:
             try:
-                self.data = []
-                with open(filename, 'r', encoding='utf-8') as csvfile:
-                    reader = csv.DictReader(csvfile)
-                    for row in reader:
-                        self.data.append(row)
-
-                if self.data:
-                    self.current_index = 0
-                    self.progress_scale.config(to=len(self.data)-1)
-                    self.progress_var.set(0)
-
-                    self.file_label.config(text=os.path.basename(filename))
-                    self.update_display()
-                    self.plot_data()
-
-                    # 显示文件信息
-                    self.show_file_info(filename)
-
-                    self.info_text.insert(tk.END, f"成功加载数据文件: {filename}\n")
-                    self.info_text.insert(tk.END, f"数据点数: {len(self.data)}\n")
-
-                else:
-                    self.info_text.insert(tk.END, "文件为空或格式错误\n")
+                rows, skipped = read_recording(filename)
+                self.data = rows
+                self.time_data = [row['timestamp'] - rows[0]['timestamp'] for row in rows]
+                self.current_line = None
+                self.progress_scale.config(to=len(rows)-1)
+                self.stop_playback()
+                self.file_label.config(text=os.path.basename(filename))
+                self.plot_data()
+                self.show_file_info(filename)
+                self.info_text.insert(tk.END, f"有效记录 {len(rows)} 条，跳过异常记录 {skipped} 条\n")
 
             except Exception as e:
                 self.info_text.insert(tk.END, f"加载文件失败: {e}\n")
@@ -186,7 +211,8 @@ class DataPlayer:
                 duration = end_time - start_time
 
                 self.info_text.insert(tk.END, f"记录时长: {duration:.1f} 秒\n")
-                self.info_text.insert(tk.END, f"采样率: {len(self.data)/duration:.1f} Hz\n")
+                if duration > 0:
+                    self.info_text.insert(tk.END, f"平均采样率 {(len(self.data)-1)/duration:.1f} Hz\n")
 
                 # 显示数据统计
                 self.show_data_statistics()
@@ -203,9 +229,8 @@ class DataPlayer:
             yaw_values = [float(row['yaw']) for row in self.data]
 
             self.info_text.insert(tk.END, "\n姿态角统计:\n")
-            self.info_text.insert(tk.END, f"Roll:  最小值={min(roll_values):6.1f}°  最大值={max(roll_values):6.1f}°  平均值={np.mean(roll_values):6.1f}°\n")
-            self.info_text.insert(tk.END, f"Pitch: 最小值={min(pitch_values):6.1f}°  最大值={max(pitch_values):6.1f}°  平均值={np.mean(pitch_values):6.1f}°\n")
-            self.info_text.insert(tk.END, f"Yaw:   最小值={min(yaw_values):6.1f}°  最大值={max(yaw_values):6.1f}°  平均值={np.mean(yaw_values):6.1f}°\n")
+            for name, values in [('Roll', roll_values), ('Pitch', pitch_values), ('Yaw', yaw_values)]:
+                self.info_text.insert(tk.END, f"{name} 最小值 {min(values):.1f}°  最大值 {max(values):.1f}°  平均值 {fmean(values):.1f}°\n")
 
         except Exception as e:
             self.info_text.insert(tk.END, f"数据统计失败: {e}\n")
@@ -215,30 +240,47 @@ class DataPlayer:
         if not self.data:
             return
 
-        self.is_playing = not self.is_playing
-
         if self.is_playing:
+            self._position = self._playhead()
+            self.is_playing = False
+            self._cancel_timer()
+        else:
+            if self._position >= self.time_data[-1]:
+                self._position = 0.0
+            self._anchor = time.monotonic()
+            self.is_playing = True
             self.play_data()
 
+    def _cancel_timer(self):
+        if self._timer is not None:
+            self.root.after_cancel(self._timer)
+            self._timer = None
+
+    def _playhead(self):
+        return self._position + (time.monotonic() - self._anchor) * self.play_speed
+
     def play_data(self):
-        """播放数据"""
+        """保持一个回调，界面延迟时直接定位到记录时间对应的最新帧。"""
+        self._timer = None
         if not self.is_playing or not self.data:
             return
 
-        if self.current_index < len(self.data):
-            self.update_display()
-            self.current_index += 1
-            self.progress_var.set(self.current_index)
-
-            # 设置下一次播放
-            delay = int(100 / self.play_speed)  # 基础10Hz
-            self.root.after(delay, self.play_data)
-        else:
+        self.current_index = max(0, bisect_right(self.time_data, self._playhead() + 1e-9) - 1)
+        self.progress_var.set(self.current_index)
+        self.update_display()
+        if self.current_index == len(self.data) - 1:
+            self._position = self.time_data[-1]
             self.is_playing = False
+            return
+        remaining = (self.time_data[self.current_index + 1] - self._playhead()) / self.play_speed
+        delay = max(1, math.ceil(min(remaining, 1.0) * 1000 - 1e-6))
+        self._timer = self.root.after(delay, self.play_data)
 
     def stop_playback(self):
         """停止播放"""
         self.is_playing = False
+        self._cancel_timer()
+        self._position = 0.0
         self.current_index = 0
         self.progress_var.set(0)
         self.update_display()
@@ -246,15 +288,25 @@ class DataPlayer:
     def seek_data(self, value):
         """跳转到指定位置"""
         if self.data:
-            self.current_index = int(float(value))
-            self.update_display()
+            self.current_index = max(0, min(int(float(value)), len(self.data) - 1))
+            self._position = self.time_data[self.current_index]
+            if self.is_playing:
+                self._cancel_timer()
+                self._anchor = time.monotonic()
+                self.play_data()
+            else:
+                self.update_display()
 
     def update_play_speed(self, event=None):
         """更新播放速度"""
-        try:
-            self.play_speed = float(self.speed_var.get())
-        except:
-            self.play_speed = 1.0
+        if self.is_playing:
+            self._position = self._playhead()
+            self._cancel_timer()
+        speed = _number(self.speed_var.get())
+        self.play_speed = speed if speed in (0.25, 0.5, 1, 2, 4) else 1.0
+        if self.is_playing:
+            self._anchor = time.monotonic()
+            self.play_data()
 
     def update_display(self):
         """更新数据显示"""
@@ -276,10 +328,13 @@ class DataPlayer:
             acc_key = f'acc_{axis}'
             gyro_key = f'gyro_{axis}'
 
-            if acc_key in row:
-                self.acc_labels[i].config(text=f"A{axis.upper()}: {float(row[acc_key]):7.3f}")
-            if gyro_key in row:
-                self.gyro_labels[i].config(text=f"G{axis.upper()}: {float(row[gyro_key]):7.3f}")
+            acc = '—' if row[acc_key] is None else f"{row[acc_key]:7.3f}"
+            gyro = '—' if row[gyro_key] is None else f"{row[gyro_key]:7.3f}"
+            self.acc_labels[i].config(text=f"A{axis.upper()}: {acc}")
+            self.gyro_labels[i].config(text=f"G{axis.upper()}: {gyro}")
+        if self.current_line is not None:
+            self.current_line.set_xdata([self.time_data[self.current_index]] * 2)
+            self.canvas.draw_idle()
 
     def plot_data(self):
         """绘制数据曲线"""
@@ -289,15 +344,12 @@ class DataPlayer:
         self.ax.clear()
 
         # 准备数据
-        time_values = []
+        time_values = self.time_data
         roll_values = []
         pitch_values = []
         yaw_values = []
 
-        base_time = float(self.data[0]['timestamp'])
-
         for row in self.data:
-            time_values.append(float(row['timestamp']) - base_time)
             roll_values.append(float(row['roll']))
             pitch_values.append(float(row['pitch']))
             yaw_values.append(float(row['yaw']))

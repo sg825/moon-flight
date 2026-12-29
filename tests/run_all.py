@@ -6,9 +6,11 @@ import sys
 from tempfile import TemporaryDirectory
 
 here = Path(__file__).resolve().parent
-cases = ["imu/test_imu.py", "uart/test_uart.py", "navigation/test.bat",
+cases = ["schedule/test_schedule.py", "telemetry/test_telemetry.py",
+         "imu/test_imu.py", "uart/test_uart.py", "navigation/test.bat",
          "receiver_control/run.py", "runtime/test_runtime.py",
-         "storage/test_storage.py", "ground_station/run.py", "ground_station/loopback.py"]
+         "storage/test_storage.py", "ground_station/run.py", "ground_station/transport.py", "ground_station/player.py",
+         "ground_station/loopback.py"]
 for case in cases:
     print("=== " + case + " ===", flush=True)
     with TemporaryDirectory() as tmp:

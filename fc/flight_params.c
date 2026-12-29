@@ -5,6 +5,86 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* 与 tools/station_link.py 的 rate_packet 对应。使用 ASCII 数字和定点数，
+ * 不允许符号、空白或科学计数法。解析、除法、回执均在调度锁之外。 */
+static bool parse_rates(const char *packet, float values[10])
+{
+    if (!packet)
+        return false;
+    unsigned sum = 0, cumulative = 0;
+    const char *p = packet;
+    for (unsigned field = 0; field < 12; ++field)
+    {
+        unsigned value = 0;
+        const unsigned width = field < 10 ? 5 : 3;
+        for (unsigned digit = 0; digit < width; ++digit)
+        {
+            unsigned char c = (unsigned char)*p++;
+            if (c < '0' || c > '9')
+                return false;
+            value = value * 10U + (c - '0');
+            if (field < 10)
+            {
+                sum = (sum + c) & 0xffU;
+                cumulative = (cumulative + sum) & 0xffU;
+            }
+        }
+        if (field < 9)
+        {
+            if (value > 32767U)
+                return false;
+            values[field] = value / 10000.0f;
+        }
+        else if (field == 9)
+        {
+            if (value < 1U || value > 2000U)
+                return false;
+            values[9] = (float)value;
+        }
+        else if (value != (field == 10 ? sum : cumulative))
+            return false;
+    }
+    return *p == '\0';
+}
+
+/* 控制线程负责解锁和读取 PID。一次调度临界区覆盖解锁检查和所有写入。
+ * 旧命令仅提供其中一个参数组，NULL 表示该组保持原值。 */
+static void apply_rates(const char *name, const float *kp, const float *ki,
+                        const float *kd, const float *limit)
+{
+    pid_controller_t *axes[] = {&g_flight_control.pid_rate_roll,
+                                &g_flight_control.pid_rate_pitch,
+                                &g_flight_control.pid_rate_yaw};
+    rt_enter_critical();
+    if (g_flight_control.armed)
+    {
+        rt_exit_critical();
+        rt_kprintf("Rejected: disarm before tuning\n");
+        return;
+    }
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        if (kp) axes[i]->kp = kp[i];
+        if (ki) axes[i]->ki = ki[i];
+        if (kd) axes[i]->kd = kd[i];
+        if (limit) axes[i]->limit = *limit;
+    }
+    if (limit) rate_limit_max = *limit;
+    rt_exit_critical();
+    rt_kprintf("Updated %s\n", name);
+}
+
+static void fc_rates(int argc, char **argv)
+{
+    float values[10];
+    if (argc != 2 || !argv || !parse_rates(argv[1], values))
+    {
+        rt_kprintf("Rejected: invalid fc_rates\n");
+        return;
+    }
+    apply_rates("fc_rates", values, values + 3, values + 6, values + 9);
+}
+
 static bool parse_param(const char *text, float *value, float low, float high)
 {
     char *end;
@@ -28,26 +108,9 @@ static void set_param(int argc, char **argv, unsigned term)
     if (term == 3 && values[0] != floorf(values[0]))
         goto invalid;
 
-    rt_enter_critical();
-    if (g_flight_control.armed)
-    {
-        rt_exit_critical();
-        rt_kprintf("Rejected: disarm before tuning\n");
-        return;
-    }
-    pid_controller_t *axes[] = {&g_flight_control.pid_rate_roll,
-                                &g_flight_control.pid_rate_pitch,
-                                &g_flight_control.pid_rate_yaw};
-    for (unsigned i = 0; i < 3; ++i)
-    {
-        if (term == 0) axes[i]->kp = values[i];
-        if (term == 1) axes[i]->ki = values[i];
-        if (term == 2) axes[i]->kd = values[i];
-        if (term == 3) axes[i]->limit = values[0];
-    }
-    if (term == 3) rate_limit_max = values[0];
-    rt_exit_critical();
-    rt_kprintf("Updated %s\n", argv[0]);
+    const float *groups[4] = {NULL, NULL, NULL, NULL};
+    groups[term] = values;
+    apply_rates(argv[0], groups[0], groups[1], groups[2], groups[3]);
     return;
 invalid:
     rt_kprintf("Rejected: invalid %s\n", argv[0]);
@@ -74,6 +137,7 @@ static void fc_show_rate_params(void)
     }
 }
 MSH_CMD_EXPORT(fc_show_rate_params, Show rate PID and limit);
+MSH_CMD_EXPORT(fc_rates, Set all rate parameters with checksum while disarmed);
 MSH_CMD_EXPORT(fc_set_rate_kp, Set disarmed rate Kp);
 MSH_CMD_EXPORT(fc_set_rate_ki, Set disarmed rate Ki);
 MSH_CMD_EXPORT(fc_set_rate_kd, Set disarmed rate Kd);

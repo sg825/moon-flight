@@ -4,6 +4,8 @@
 #include "drv_common.h"
 #include "drv_gpio.h"
 #include "flight_init.h"
+#define FC_SCHEDULE_CONSTANTS_ONLY
+#include "flight_schedule.h"
 #include "imu.h"
 #include "wk_system.h"
 #include <rtdevice.h>
@@ -30,12 +32,17 @@ void flight_init_entry(void *parameter)
 
 int main(void)
 {
-    /* set led2 pin mode to output */
+    /* PC2 is not configured in the SD-only build. */
     rt_pin_mode(LED1_PIN, PIN_MODE_OUTPUT);
 
-    rt_thread_t flight_init_thread = rt_thread_create("flight_init", flight_init_entry, NULL, 2048, 5, 10);
-    if (!flight_init_thread || rt_thread_startup(flight_init_thread) != RT_EOK)
+    rt_thread_t worker = rt_thread_create("fc_init", flight_init_entry, RT_NULL, 3072,
+                                           FC_PRIORITY_INIT, FC_SLICE_TICKS);
+    if (!worker || rt_thread_startup(worker) != RT_EOK)
+    {
+        if (worker)
+            rt_thread_delete(worker);
         rt_kprintf("[FC] Cannot start initialization thread\n");
+    }
 
     while (1)
     {
